@@ -1,0 +1,83 @@
+syntax = "proto3";
+
+package employee;
+
+// Employee service definition
+service EmployeeService {
+  // Get a single employee by ID
+  rpc GetEmployee (EmployeeRequest) returns (EmployeeResponse);
+  
+  // Get all employees
+  rpc GetAllEmployees (EmptyRequest) returns (EmployeeListResponse);
+  
+  // Create a new employee
+  rpc CreateEmployee (CreateEmployeeRequest) returns (EmployeeResponse);
+  
+  // Update an existing employee
+  rpc UpdateEmployee (UpdateEmployeeRequest) returns (EmployeeResponse);
+  
+  // Delete an employee
+  rpc DeleteEmployee (EmployeeRequest) returns (DeleteResponse);
+  
+  // Search employees by department
+  rpc SearchByDepartment (DepartmentRequest) returns (EmployeeListResponse);
+  
+  // Stream all employees (server streaming)
+  rpc StreamEmployees (EmptyRequest) returns (stream EmployeeResponse);
+}
+
+// Request message for getting a single employee
+message EmployeeRequest {
+  int32 id = 1;
+}
+
+// Request message for creating an employee
+message CreateEmployeeRequest {
+  string name = 1;
+  string email = 2;
+  string department = 3;
+  int32 age = 4;
+  double salary = 5;
+}
+
+// Request message for updating an employee
+message UpdateEmployeeRequest {
+  int32 id = 1;
+  string name = 2;
+  string email = 3;
+  string department = 4;
+  int32 age = 5;
+  double salary = 6;
+}
+
+// Request message for searching by department
+message DepartmentRequest {
+  string department = 1;
+}
+
+// Empty request message
+message EmptyRequest {
+}
+
+// Employee response message
+message EmployeeResponse {
+  int32 id = 1;
+  string name = 2;
+  string email = 3;
+  string department = 4;
+  int32 age = 5;
+  double salary = 6;
+  string created_at = 7;
+}
+
+// List of employees response
+message EmployeeListResponse {
+  repeated EmployeeResponse employees = 1;
+  int32 total_count = 2;
+}
+
+// Delete response message
+message DeleteResponse {
+  bool success = 1;
+  string message = 2;
+}

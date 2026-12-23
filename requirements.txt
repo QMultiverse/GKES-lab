@@ -1,0 +1,16 @@
+# One shared environment for all three projects (Python 3.13). Install with: .\run.ps1 setup
+robotframework==7.5.1
+
+# gRPC service (code in grpc-service/generated is created from protos/ by run.ps1)
+grpcio==1.86.1
+grpcio-tools==1.86.1
+protobuf==7.37.1
+
+# Kafka pipeline; also used by the gRPC service when it publishes to Kafka
+kafka-python==3.0.13
+
+# Elasticsearch: the client's major version must match the server (8.x in docker-compose.yml)
+elasticsearch==8.19.3
+pandas==3.1.2
+numpy==2.5.5
+requests==2.34.2

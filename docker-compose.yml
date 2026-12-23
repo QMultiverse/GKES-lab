@@ -1,0 +1,137 @@
+# One shared stack for all three projects. Services are grouped by profile, so you start only what you need:
+#   es     Elasticsearch on its own                    (elasticsearch-tests)
+#   kafka  Kafka + Logstash + Elasticsearch            (kafka-pipeline, end-to-end)
+#   all    everything above plus Kibana and Kafka UI (heavier on memory)
+# The gRPC service needs none of this: it runs as a plain Python process (see run.ps1).
+# Memory limits are kept small on purpose; raise ES_JAVA_OPTS if Elasticsearch runs short.
+
+name: grpc-kafka-elasticsearch-lab
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+    container_name: lab-elasticsearch
+    profiles: ["es", "kafka", "all"]
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  # Kafka in KRaft mode: no Zookeeper needed.
+  # Containers reach it on kafka:29092, your computer on localhost:9092.
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: lab-kafka
+    profiles: ["kafka", "all"]
+    environment:
+      CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,PLAINTEXT_HOST://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx384m"
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+
+  # One-off: creates the pipeline topics before Logstash subscribes, otherwise Logstash auto-creates them
+  # with 1 partition and the tests expect employee-events to have 3.
+  kafka-init:
+    image: apache/kafka:3.9.0
+    container_name: lab-kafka-init
+    profiles: ["kafka", "all"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        T="/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --replication-factor 1"
+        $$T --topic employee-events --partitions 3
+        $$T --topic system-logs --partitions 1
+        $$T --topic user-actions --partitions 1
+        $$T --topic grpc-employee-events --partitions 1
+    environment:
+      KAFKA_HEAP_OPTS: "-Xmx128m"
+    restart: "no"
+
+  # Reads the Kafka topics and writes them to Elasticsearch (kafka-pipeline/logstash/pipeline).
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.17.0
+    container_name: lab-logstash
+    profiles: ["kafka", "all"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      elasticsearch:
+        condition: service_healthy
+    environment:
+      LS_JAVA_OPTS: "-Xms256m -Xmx256m"
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      XPACK_MONITORING_ENABLED: "false"
+    ports:
+      - "9600:9600"
+    volumes:
+      - ./kafka-pipeline/logstash/pipeline:/usr/share/logstash/pipeline:ro
+    command: logstash -f /usr/share/logstash/pipeline/kafka-to-es.conf
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9600/_node/pipelines/main | grep -q main"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.17.0
+    container_name: lab-kibana
+    profiles: ["all"]
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+    ports:
+      - "5601:5601"
+
+  # Port 8081 on your computer, because 8080 is taken by another project's container.
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: lab-kafka-ui
+    profiles: ["all"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: lab
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    ports:
+      - "8081:8080"
+
+volumes:
+  es-data:
+  kafka-data:

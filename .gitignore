@@ -1,0 +1,36 @@
+# --- Python ---------------------------------------------------------------------------------------
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# gRPC code generated from grpc-service/protos by ".\run.ps1 setup" (and before each gRPC run)
+grpc-service/generated/
+
+# --- Test output ----------------------------------------------------------------------------------
+# Robot reports, logs, server logs and Xray previews: produced by every run, kept by Jenkins per build
+results/
+output.xml
+log.html
+report.html
+*.log
+
+# --- Secrets and local settings -------------------------------------------------------------------
+# Xray credentials live outside the repo (%USERPROFILE%\.xray\credentials.json); these are extra guards
+.env
+.env.*
+*credentials*.json
+*.pem
+*.key
+
+# --- Editors and OS -------------------------------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store

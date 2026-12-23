@@ -1,0 +1,9 @@
+// Jenkins pipeline: Robot tests for the end-to-end flow (gRPC -> Kafka -> Logstash -> Elasticsearch).
+// Results go to Xray Test Set "End to end", as a new Test Execution in the TEST_PLAN Test Plan.
+// The stages are in jenkins/lab-pipeline.groovy; job setup is in jenkins/README.md.
+
+node('lab-windows') {
+    checkout scm
+    def lab = load 'jenkins/lab-pipeline.groovy'
+    lab.run(suite: 'e2e', usesDocker: true)
+}

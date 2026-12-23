@@ -1,0 +1,217 @@
+"""
+gRPC Employee Service Server
+Implements the EmployeeService defined in employee.proto
+"""
+
+import grpc
+from concurrent import futures
+import logging
+import sys
+import os
+from datetime import datetime, timezone
+import time
+
+# Add generated directory to path
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'generated'))
+
+import employee_pb2
+import employee_pb2_grpc
+
+from kafka_publisher import NullPublisher, create_publisher
+
+
+class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
+    """Implementation of EmployeeService"""
+    
+    def __init__(self, publisher=None):
+        # Publishes create/update/delete events to Kafka when configured (see kafka_publisher.py)
+        self.publisher = publisher or NullPublisher()
+        # In-memory employee database
+        self.employees = {
+            1: {
+                'id': 1,
+                'name': 'John Doe',
+                'email': 'john.doe@company.com',
+                'department': 'Engineering',
+                'age': 30,
+                'salary': 75000.0,
+                'created_at': '2020-01-15T00:00:00Z'
+            },
+            2: {
+                'id': 2,
+                'name': 'Jane Smith',
+                'email': 'jane.smith@company.com',
+                'department': 'Marketing',
+                'age': 28,
+                'salary': 65000.0,
+                'created_at': '2021-03-20T00:00:00Z'
+            },
+            3: {
+                'id': 3,
+                'name': 'Bob Johnson',
+                'email': 'bob.johnson@company.com',
+                'department': 'Sales',
+                'age': 35,
+                'salary': 70000.0,
+                'created_at': '2019-06-10T00:00:00Z'
+            },
+            4: {
+                'id': 4,
+                'name': 'Alice Williams',
+                'email': 'alice.williams@company.com',
+                'department': 'Engineering',
+                'age': 32,
+                'salary': 80000.0,
+                'created_at': '2020-11-05T00:00:00Z'
+            },
+            5: {
+                'id': 5,
+                'name': 'Charlie Brown',
+                'email': 'charlie.brown@company.com',
+                'department': 'HR',
+                'age': 29,
+                'salary': 60000.0,
+                'created_at': '2022-02-14T00:00:00Z'
+            }
+        }
+        self.next_id = 6
+    
+    def GetEmployee(self, request, context):
+        """Get a single employee by ID"""
+        print(f"GetEmployee called with ID: {request.id}")
+        
+        if request.id not in self.employees:
+            context.set_code(grpc.StatusCode.NOT_FOUND)
+            context.set_details(f'Employee with ID {request.id} not found')
+            return employee_pb2.EmployeeResponse()
+        
+        emp = self.employees[request.id]
+        return employee_pb2.EmployeeResponse(**emp)
+    
+    def GetAllEmployees(self, request, context):
+        """Get all employees"""
+        print("GetAllEmployees called")
+        
+        employees_list = [
+            employee_pb2.EmployeeResponse(**emp)
+            for emp in self.employees.values()
+        ]
+        
+        return employee_pb2.EmployeeListResponse(
+            employees=employees_list,
+            total_count=len(employees_list)
+        )
+    
+    def CreateEmployee(self, request, context):
+        """Create a new employee"""
+        print(f"CreateEmployee called: {request.name}")
+        
+        employee_id = self.next_id
+        self.next_id += 1
+        
+        new_employee = {
+            'id': employee_id,
+            'name': request.name,
+            'email': request.email,
+            'department': request.department,
+            'age': request.age,
+            'salary': request.salary,
+            'created_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        }
+        
+        self.employees[employee_id] = new_employee
+        self.publisher.publish('employee_created', new_employee)
+        
+        return employee_pb2.EmployeeResponse(**new_employee)
+    
+    def UpdateEmployee(self, request, context):
+        """Update an existing employee"""
+        print(f"UpdateEmployee called with ID: {request.id}")
+        
+        if request.id not in self.employees:
+            context.set_code(grpc.StatusCode.NOT_FOUND)
+            context.set_details(f'Employee with ID {request.id} not found')
+            return employee_pb2.EmployeeResponse()
+        
+        # Update employee
+        self.employees[request.id].update({
+            'name': request.name,
+            'email': request.email,
+            'department': request.department,
+            'age': request.age,
+            'salary': request.salary
+        })
+        self.publisher.publish('employee_updated', self.employees[request.id])
+        
+        return employee_pb2.EmployeeResponse(**self.employees[request.id])
+    
+    def DeleteEmployee(self, request, context):
+        """Delete an employee"""
+        print(f"DeleteEmployee called with ID: {request.id}")
+        
+        if request.id not in self.employees:
+            return employee_pb2.DeleteResponse(
+                success=False,
+                message=f'Employee with ID {request.id} not found'
+            )
+        
+        deleted = self.employees.pop(request.id)
+        self.publisher.publish('employee_deleted', deleted)
+        
+        return employee_pb2.DeleteResponse(
+            success=True,
+            message=f'Employee with ID {request.id} deleted successfully'
+        )
+    
+    def SearchByDepartment(self, request, context):
+        """Search employees by department"""
+        print(f"SearchByDepartment called: {request.department}")
+        
+        matching_employees = [
+            employee_pb2.EmployeeResponse(**emp)
+            for emp in self.employees.values()
+            if emp['department'] == request.department
+        ]
+        
+        return employee_pb2.EmployeeListResponse(
+            employees=matching_employees,
+            total_count=len(matching_employees)
+        )
+    
+    def StreamEmployees(self, request, context):
+        """Stream all employees (server streaming)"""
+        print("StreamEmployees called")
+        
+        for emp in self.employees.values():
+            yield employee_pb2.EmployeeResponse(**emp)
+            time.sleep(0.1)  # Simulate streaming delay
+
+
+def serve(port=None):
+    """Start the gRPC server (port from GRPC_PORT, default 50051)"""
+    port = port or int(os.environ.get('GRPC_PORT', '50051'))
+    publisher = create_publisher()
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
+    employee_pb2_grpc.add_EmployeeServiceServicer_to_server(
+        EmployeeServicer(publisher), server
+    )
+    
+    server_address = f'[::]:{port}'
+    server.add_insecure_port(server_address)
+    
+    print(f'Starting gRPC server on {server_address}')
+    server.start()
+    print('Server started successfully!')
+    
+    try:
+        server.wait_for_termination()
+    except KeyboardInterrupt:
+        print('\nShutting down server...')
+        server.stop(0)
+    finally:
+        publisher.close()
+
+
+if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+    serve()

@@ -1,0 +1,11 @@
+name,age,email,department,salary,hire_date
+John Doe,30,john.doe@company.com,Engineering,75000,2020-01-15
+Jane Smith,28,jane.smith@company.com,Marketing,65000,2021-03-20
+Bob Johnson,35,bob.johnson@company.com,Sales,70000,2019-06-10
+Alice Williams,32,alice.williams@company.com,Engineering,80000,2020-11-05
+Charlie Brown,29,charlie.brown@company.com,HR,60000,2022-02-14
+Diana Prince,31,diana.prince@company.com,Engineering,78000,2021-08-22
+Eve Martinez,27,eve.martinez@company.com,Marketing,62000,2022-05-30
+Frank Castle,36,frank.castle@company.com,Sales,72000,2018-09-12
+Grace Hopper,33,grace.hopper@company.com,Engineering,85000,2019-12-01
+Henry Ford,30,henry.ford@company.com,Operations,68000,2021-07-18

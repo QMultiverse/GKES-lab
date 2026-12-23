@@ -1,0 +1,122 @@
+"""
+Command line for the Robot Framework -> Xray publisher.
+
+  python -m xray_publisher publish --suite grpc --plan "Regression"
+  python -m xray_publisher publish --suite grpc --plan "Regression" --dry-run results/grpc/xray-preview.json
+  python -m xray_publisher publish --output path/to/output.xml --test-set "My set" --plan "Regression"
+  python -m xray_publisher check
+
+publish uploads only from a Jenkins build (BUILD_URL is set): runs on developer machines never upload.
+Use --dry-run locally to see what would be sent. check only reads from Xray (credentials and project).
+"""
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from .publisher import Publisher, dry_run
+from .xray_client import XrayClient, XrayError, load_credentials
+
+# The lab's suites: where run.ps1 writes their results, and the Xray Test Set each one belongs to
+SUITES = {
+    "grpc": ("results/grpc/output.xml", "gRPC service"),
+    "kafka": ("results/kafka/output.xml", "Kafka pipeline"),
+    "es": ("results/es/output.xml", "Elasticsearch"),
+    "e2e": ("results/e2e/output.xml", "End to end"),
+}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m xray_publisher", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    pub = sub.add_parser("publish", help="publish a Robot output.xml to Xray (Jenkins only, or --dry-run)")
+    pub.add_argument("--suite", choices=sorted(SUITES), help="lab suite: sets --output and --test-set")
+    pub.add_argument("--output", type=Path, help="Robot Framework output.xml")
+    pub.add_argument("--project", default=os.environ.get("XRAY_PROJECT_KEY"), help="Jira project key (XRAY_PROJECT_KEY)")
+    pub.add_argument("--test-set", help="Test Set name: found by exact name, created if missing")
+    pub.add_argument("--plan", required=True, help="Test Plan name: found by exact name, created if missing")
+    pub.add_argument("--environment", default="", help="Xray test environment, e.g. jenkins")
+    pub.add_argument("--summary", default="", help="Test Execution summary (default: test set and build)")
+    pub.add_argument("--result-file", type=Path, help="write the created issue keys here as JSON")
+    pub.add_argument("--dry-run", type=Path, metavar="FILE", help="write what would be sent to FILE; send nothing")
+
+    chk = sub.add_parser("check", help="read-only: check the credentials and list the project's Xray issues")
+    chk.add_argument("--project", default=os.environ.get("XRAY_PROJECT_KEY"), help="Jira project key")
+
+    args = parser.parse_args(argv)
+    if args.command == "publish":
+        if args.suite:
+            default_output, default_set = SUITES[args.suite]
+            args.output = args.output or Path(default_output)
+            args.test_set = args.test_set or default_set
+        if not args.output or not args.test_set:
+            parser.error("give --suite, or both --output and --test-set")
+    if not args.project:
+        parser.error("--project (or XRAY_PROJECT_KEY) is required")
+    try:
+        return publish(args) if args.command == "publish" else check(args)
+    except (XrayError, ValueError, FileNotFoundError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+
+
+def publish(args):
+    if not args.output.exists():
+        raise FileNotFoundError(f"{args.output} not found: did the tests run?")
+    build = os.environ.get("BUILD_URL")
+    summary = args.summary or f"{args.test_set} - {os.environ.get('JOB_NAME', 'local')} #{os.environ.get('BUILD_NUMBER', '-')}"
+    description = "\n".join(line for line in [
+        "Robot Framework results published by xray_publisher.",
+        f"Jenkins build: {build}" if build else "",
+        f"Git commit: {os.environ['GIT_COMMIT']}" if os.environ.get("GIT_COMMIT") else "",
+        f"Agent: {os.environ['NODE_NAME']}" if os.environ.get("NODE_NAME") else "",
+    ] if line)
+
+    if args.dry_run:
+        preview = dry_run(args.output, args.project, args.test_set, args.plan, summary, description, args.environment)
+        args.dry_run.parent.mkdir(parents=True, exist_ok=True)
+        args.dry_run.write_text(json.dumps(preview, indent=2, ensure_ascii=False), encoding="utf-8")
+        steps = sum(len(t["steps"]) for t in preview["tests"])
+        print(f"Dry run: {len(preview['tests'])} tests, {steps} steps -> Test Set '{args.test_set}', "
+              f"Test Plan '{args.plan}'. Nothing sent. Preview: {args.dry_run}")
+        return 0
+
+    if not build:
+        raise ValueError("Refusing to upload: publishing to Xray only runs in Jenkins (BUILD_URL is not set). "
+                         "Use --dry-run FILE to preview locally.")
+
+    cid, secret, _ = load_credentials()
+    client = XrayClient(cid, secret)
+    result = Publisher(client, args.project).publish(args.output, args.test_set, args.plan, summary, description,
+                                                     args.environment or None)
+    if args.result_file:
+        args.result_file.parent.mkdir(parents=True, exist_ok=True)
+        args.result_file.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    jira = os.environ.get("JIRA_BASE_URL", "").rstrip("/")
+    link = f" {jira}/browse/{result['testExecution']}" if jira else ""
+    print(f"Published: Test Execution {result['testExecution']}{link} (Test Plan {result['testPlan']}, "
+          f"Test Set {result['testSet']})")
+    return 0
+
+
+def check(args):
+    cid, secret, source = load_credentials()
+    client = XrayClient(cid, secret)
+    print(f"Authenticated with Xray using {source}")
+    jql = f'project = "{args.project}"'
+    tests = client.find_tests(jql)
+    sets = client.find_test_sets(jql)
+    plans = client.find_test_plans(jql)
+    print(f"Project {args.project}: {len(tests)} tests, {len(sets)} test sets, {len(plans)} test plans")
+    for kind, items in (("Test Set", sets), ("Test Plan", plans)):
+        for item in items:
+            print(f"  {kind} {item['jira']['key']}: {item['jira'].get('summary')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
