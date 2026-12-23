@@ -1,0 +1,9 @@
+# Normalize line endings in the repository; check out Windows scripts with CRLF so cmd.exe and
+# PowerShell run them correctly on any machine, including Jenkins agents with a different git setting.
+* text=auto
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.sh  text eol=lf
+*.png binary
+*.jpg binary
