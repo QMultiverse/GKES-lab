@@ -6,13 +6,28 @@ Provides keywords for testing gRPC EmployeeService
 import sys
 import os
 from robot.api import logger
+# gRPC logs each refused TLS handshake to the console; the security tests check and report those themselves
+os.environ.setdefault('GRPC_VERBOSITY', 'ERROR')
 import grpc
 
 # Add paths
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'generated'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'client'))
 
-from employee_client import EmployeeClient
+import employee_pb2
+from employee_client import CERT_DIR, EmployeeClient
+
+# The connections the server must refuse (keyword "GRPC Connection Should Be Refused"): the make_channel options
+# for each. "untrusted" certificates come from a second CA the lab does not trust (security/make_certs.py).
+UNTRUSTED = CERT_DIR / 'untrusted'
+REFUSED_CONNECTIONS = {
+    'plain text': {'insecure': True},
+    'no client certificate': {'client_cert': None, 'client_key': None},
+    'untrusted client certificate': {'client_cert': UNTRUSTED / 'robot-tests.crt',
+                                     'client_key': UNTRUSTED / 'robot-tests.key'},
+    'untrusted server certificate': {'ca_cert': UNTRUSTED / 'ca.crt'},
+    'wrong server name': {'server_name': 'wrong.example'},
+}
 
 
 class GrpcEmployeeLibrary:
@@ -54,6 +69,34 @@ class GrpcEmployeeLibrary:
             self.log_both(f"ERROR: Failed to connect to gRPC server: {str(e)}")
             raise
     
+    def grpc_connection_should_be_refused(self, connection, host='localhost', port=50051):
+        """
+        Opens a separate connection of the given kind and checks the server refuses it (the connection made by
+        Connect To GRPC Server is not touched). Returns the error.
+
+        connection: plain text | no client certificate | untrusted client certificate |
+                    untrusted server certificate | wrong server name
+
+        Example:
+            | GRPC Connection Should Be Refused | no client certificate |
+        """
+        if connection not in REFUSED_CONNECTIONS:
+            raise ValueError(f"Unknown connection '{connection}': use {', '.join(REFUSED_CONNECTIONS)}")
+        client = EmployeeClient(host=host, port=int(port), **REFUSED_CONNECTIONS[connection])
+        try:
+            response = client.stub.GetAllEmployees(employee_pb2.EmptyRequest(), timeout=10)
+        except grpc.RpcError as e:
+            if e.code() != grpc.StatusCode.UNAVAILABLE:
+                raise AssertionError(f"Expected the connection to be refused (UNAVAILABLE), got {e.code().name}: "
+                                     f"{e.details()}")
+            self.log_both(f"Refused as expected ({connection}): {e.code().name}")
+            logger.info(f"Details: {e.details()}")
+            return f"{e.code().name}: {e.details()}"
+        finally:
+            client.close()
+        raise AssertionError(f"The server accepted a connection with {connection} "
+                             f"({response.total_count} employees returned)")
+
     def disconnect_from_grpc_server(self):
         """
         Disconnect from gRPC server

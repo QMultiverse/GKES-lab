@@ -15,5 +15,8 @@ pandas==3.1.2
 numpy==2.5.5
 requests==2.34.2
 
+# The lab certificates (.\run.ps1 certs: security/make_certs.py)
+cryptography==51.0.1
+
 # Parallel test runs (.\run.ps1 test <suite> --parallel N)
 robotframework-pabot==5.3.0

@@ -1,6 +1,10 @@
 """
 gRPC Employee Service Server
 Implements the EmployeeService defined in employee.proto
+
+Secured with mutual TLS (mTLS): the server shows its certificate (grpc-server) and accepts only clients that show
+a certificate signed by the lab CA. There is no plain-text port. The certificates are in certs/ (".\\run.ps1 certs"
+makes them; LAB_CERT_DIR points elsewhere).
 """
 
 import grpc
@@ -11,6 +15,7 @@ import os
 from datetime import datetime, timezone
 import threading
 import time
+from pathlib import Path
 
 # Add generated directory to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'generated'))
@@ -19,6 +24,19 @@ import employee_pb2
 import employee_pb2_grpc
 
 from kafka_publisher import NullPublisher, create_publisher
+
+CERT_DIR = Path(os.environ.get('LAB_CERT_DIR') or Path(__file__).resolve().parents[2] / 'certs')
+
+
+def server_credentials(cert_dir=CERT_DIR):
+    """mTLS: the server's certificate and key, and the lab CA that client certificates must be signed by."""
+    cert_dir = Path(cert_dir)
+    files = [cert_dir / 'grpc-server.key', cert_dir / 'grpc-server.crt', cert_dir / 'ca.crt']
+    missing = [str(f) for f in files if not f.exists()]
+    if missing:
+        raise SystemExit(f"Certificate files missing: {', '.join(missing)}. Run .\\run.ps1 certs first.")
+    key, cert, ca = (f.read_bytes() for f in files)
+    return grpc.ssl_server_credentials([(key, cert)], root_certificates=ca, require_client_auth=True)
 
 
 class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
@@ -214,9 +232,9 @@ def serve(port=None):
     )
     
     server_address = f'[::]:{port}'
-    server.add_insecure_port(server_address)
+    server.add_secure_port(server_address, server_credentials())
     
-    print(f'Starting gRPC server on {server_address}')
+    print(f'Starting gRPC server on {server_address} (mTLS, certificates from {CERT_DIR})')
     server.start()
     print('Server started successfully!')
     

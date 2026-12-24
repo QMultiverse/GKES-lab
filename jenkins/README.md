@@ -16,7 +16,9 @@ Every build: **Setup → Build: consumer (kafka and e2e jobs) → Health status 
 Publish to Xray → Cleanup** (`jenkins/lab-pipeline.groovy`, shared by all the jobs). `lab-all` adds **Start
 services** before the tests, and runs its four Test stages side by side inside **Tests**. See [Health check](#health-check) for how
 unhealthy services skip tests. *Build: consumer* runs the Java consumer's JUnit tests with Maven (on the
-agent's PATH) and shows them under *Test Result*; the Kafka suite then builds its Docker image.
+agent's PATH) and shows them under *Test Result*; the Kafka suite then builds its Docker image. *Setup* also
+makes fresh lab certificates (`certs\`, used for the gRPC service's mutual TLS) in every build, so no certificate
+is kept between builds or stored in Jenkins.
 
 `lab-all` starts everything once (*Start services*: Docker, and one gRPC server in the background), then runs
 the four suites **at the same time**, as parallel stages *Test: grpc*, *Test: kafka*, *Test: es* and *Test: e2e*,
@@ -24,7 +26,7 @@ so the stage view still shows which suite failed. Failed tests turn that suite's
 the other suites carry on. The results are merged (`.\run.ps1 combine`) into one Robot report and published in
 **one upload** as **one Test Execution** with all the tests, each still in its own suite's Test Set. A suite that
 produced no results at all fails the build after the rest is published. The build description shows each
-suite's result (e.g. `gRPC service 15/15, Kafka pipeline 15/15, ...`) and the Test Execution.
+suite's result (e.g. `gRPC service 20/20, Kafka pipeline 15/15, ...`) and the Test Execution.
 
 Within a suite, `PARALLEL_TESTS` sets how many tests run at the same time (Pabot; see [Parameters](#parameters)).
 The tests are written to be independent of each other; the end-to-end tests are the exception (E2E002 and E2E003

@@ -14,15 +14,17 @@ grpc-service/
 ├── client/example_client.py         a runnable example using that client
 ├── client/GrpcEmployeeLibrary.py    the Robot Framework library
 ├── keywords/grpc.robot              reusable keywords
-└── tests/grpc_employee_tests.robot  15 test cases
+└── tests/grpc_employee_tests.robot  20 test cases (5 of them security tests)
 ```
+
+The service is secured with **mutual TLS (mTLS)**: see [Security](#security-mutual-tls).
 
 ## Running
 
 From the repository root (Windows, Python 3.13; no Docker needed for this suite):
 
 ```powershell
-.\run.ps1 setup                         # once: .venv, requirements, generated gRPC code
+.\run.ps1 setup                         # once: .venv, requirements, generated gRPC code, certificates
 .\run.ps1 test grpc                     # starts the server, runs the suite, stops the server
 .\run.ps1 test grpc --include smoke     # any robot options after the suite name
 ```
@@ -67,6 +69,46 @@ The server listens on port **50051** (`GRPC_PORT` changes it; the tests use `${G
 | 4 | Alice Williams | Engineering | 32 | 80,000 |
 | 5 | Charlie Brown | HR | 29 | 60,000 |
 
+## Security: mutual TLS
+
+The server has **no plain-text port**: every connection is TLS, and both sides show a certificate.
+
+- **The server** shows `certs/grpc-server.crt` (valid for `localhost`, `127.0.0.1` and `::1`) and accepts only
+  clients whose certificate is signed by the lab CA (`require_client_auth=True`).
+- **The client** (`client/employee_client.py`, used by the Robot library and the end-to-end suite) checks the
+  server's certificate against the lab CA and its name, and shows its own certificate, `certs/robot-tests.crt`.
+
+The certificates are made by `.\run.ps1 certs` (`security/make_certs.py`): a lab certificate authority (CA)
+and, signed by it, a certificate for each server and client, in PEM format. They go into `certs/`, which is
+git-ignored: never commit it. `run.ps1` makes them when they are missing or close to expiry, so you rarely need
+the command; `.\run.ps1 certs renew` makes new ones. Jenkins makes fresh ones in every build. `LAB_CERT_DIR`
+points the server and client to another folder.
+
+In code, the client side is:
+
+```python
+creds = grpc.ssl_channel_credentials(root_certificates=ca, private_key=client_key, certificate_chain=client_cert)
+channel = grpc.secure_channel("localhost:50051", creds)
+```
+
+and the server side:
+
+```python
+creds = grpc.ssl_server_credentials([(server_key, server_cert)], root_certificates=ca, require_client_auth=True)
+server.add_secure_port("[::]:50051", creds)
+```
+
+TC016-TC020 show that the server and client refuse what they should (keyword `GRPC Connection Should Be
+Refused`, which opens a separate connection and expects `UNAVAILABLE`):
+
+| Test | Connection | Refused by |
+|---|---|---|
+| TC016 | plain text, no TLS | server |
+| TC017 | TLS, but no client certificate | server |
+| TC018 | a client certificate from another CA (`certs/untrusted/`) | server |
+| TC019 | a server certificate the client's CA did not sign | client |
+| TC020 | the server's certificate checked for another name | client |
+
 ### Publishing to Kafka
 
 When `KAFKA_BOOTSTRAP_SERVERS` is set (`.\run.ps1 grpc-server -Kafka` sets it to `localhost:9092`), every
@@ -105,13 +147,14 @@ much faster: each process has to start Robot and connect first.
 | TC013 | e2e, crud | create, read, update and delete in one flow |
 | TC014 | integrity, validation | data stays consistent across calls |
 | TC015 | performance, stress | many operations in a row |
+| TC016-TC020 | security, tls / mtls | connections without TLS or with the wrong certificates are refused |
 
 ## Keywords
 
 From the library (`client/GrpcEmployeeLibrary.py`): `Connect To GRPC Server`, `Disconnect From GRPC Server`,
 `Get Employee By ID`, `Get All Employees`, `Create Employee`, `Update Employee`, `Delete Employee`,
 `Search Employees By Department`, `Stream All Employees`, `Get Employee Count`, `Employee Should Have Field`,
-`Employees List Should Have Count`.
+`Employees List Should Have Count`, `GRPC Connection Should Be Refused`.
 
 From `keywords/grpc.robot`: `Setup GRPC Connection`, `Teardown GRPC Connection`, `Verify Employee Exists`,
 `Verify Employee Has Name`, `Verify Employee Has Department`, `Create Test Employee`,
@@ -133,7 +176,7 @@ import sys
 sys.path.insert(0, "grpc-service/client")
 from employee_client import EmployeeClient
 
-client = EmployeeClient(host="localhost", port=50051)
+client = EmployeeClient(host="localhost", port=50051)   # mTLS with the lab certificates in certs/
 print(client.get_employee(1).name)
 print(client.search_by_department("Engineering").total_count)
 created = client.create_employee("Test User", "test@company.com", "IT", 30, 70000)
@@ -156,6 +199,12 @@ window, or find it with `netstat -ano | findstr :50051` and stop that process wi
 **"gRPC server did not start".** Look at `results\grpc-server.log`.
 
 **"No module named 'employee_pb2'".** The generated code is missing: run `.\run.ps1 setup`.
+
+**"Certificate files missing"** or **"CA certificate not found".** Make the certificates: `.\run.ps1 certs`.
+
+**"failed to connect to all addresses ... Tls handshake failed"** or **"End of TCP stream".** The TLS
+handshake failed: a client without the lab certificates, or certificates from different runs of
+`run.ps1 certs`. Restart the server after `.\run.ps1 certs renew`, so both sides use the same CA.
 
 **"failed to connect to all addresses"** when running the tests by hand. The server isn't running: start it
 with `.\run.ps1 grpc-server`, or use `.\run.ps1 test grpc`, which starts it for you.

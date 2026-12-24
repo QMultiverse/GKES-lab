@@ -12,13 +12,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'generated'))
 
 import employee_pb2
 import employee_pb2_grpc
+from employee_client import make_channel
 
 
 def run_client_example():
     """Run example gRPC client operations"""
     
-    # Create a channel to the server
-    channel = grpc.insecure_channel('localhost:50051')
+    # Create a channel to the server: mutual TLS with the lab certificates (certs/, made by .\run.ps1 certs)
+    channel = make_channel('localhost', 50051)
     
     # Create a stub (client)
     stub = employee_pb2_grpc.EmployeeServiceStub(channel)

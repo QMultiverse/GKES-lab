@@ -57,6 +57,8 @@ def run(Map cfg) {
                     foreach ($s in ($env:LAB_SUITES -split ' ') + 'all') {
                         Remove-Item -Recurse -Force "results\\$s" -ErrorAction SilentlyContinue
                     }
+                    # Fresh lab certificates for every build (setup makes them): none are kept or stored in Jenkins
+                    Remove-Item -Recurse -Force certs -ErrorAction SilentlyContinue
                     .\\run.ps1 setup
                 '''
             }
@@ -290,6 +292,8 @@ def healthcheck() {
                     Remove-Item -Recurse -Force "results\\$s" -ErrorAction SilentlyContinue
                 }
                 Remove-Item -Force results\\healthcheck.json -ErrorAction SilentlyContinue
+                # Fresh lab certificates for every build (setup makes them): none are kept or stored in Jenkins
+                Remove-Item -Recurse -Force certs -ErrorAction SilentlyContinue
                 .\\run.ps1 setup
             '''
         }

@@ -2,7 +2,8 @@
   One entry point for the lab. Run from this folder:  .\run.ps1 <command> [options]
   (or run.cmd <command> if PowerShell scripts are blocked on this computer)
 
-  setup                      create .venv, install requirements, generate the gRPC code
+  setup                      create .venv, install requirements, generate the gRPC code and the certificates
+  certs [renew]              make the lab certificates in certs\ (kept while valid; renew: new ones)
   up <es|kafka|all>          start a Docker group and wait until it is healthy
   down                       stop all containers (data kept)
   clean                      stop all containers and delete their data
@@ -74,6 +75,14 @@ function Update-GrpcCode {
     Set-Content -Path (Join-Path $out "__init__.py") -Value "" -Encoding ascii
 }
 
+# The lab certificates (security/make_certs.py): made when missing or close to expiry, kept otherwise
+function Update-Certs([bool] $Renew = $false) {
+    $certArgs = @("-m", "security.make_certs")
+    if ($Renew) { $certArgs += "--renew" }
+    & $Py @certArgs | ForEach-Object { if ($_ -like "*made*") { Write-Step $_ } else { Write-Host $_ } }
+    if ($LASTEXITCODE -ne 0) { throw "Making the certificates failed" }
+}
+
 function Test-Port([int] $Port) {
     $client = New-Object System.Net.Sockets.TcpClient
     try { return $client.ConnectAsync("localhost", $Port).Wait(500) } catch { return $false } finally { $client.Dispose() }
@@ -99,6 +108,7 @@ function Start-GrpcServer([bool] $WithKafka) {
         throw "Port $GrpcPort is already in use: stop the gRPC server running there first."
     }
     Update-GrpcCode
+    Update-Certs
     New-Item -ItemType Directory -Force $Results | Out-Null
     if ($WithKafka) { $env:KAFKA_BOOTSTRAP_SERVERS = "localhost:9092" } else { Remove-Item Env:KAFKA_BOOTSTRAP_SERVERS -ErrorAction SilentlyContinue }
     $proc = Start-Process -FilePath $Py -ArgumentList "grpc-service\server\employee_server.py" -PassThru -NoNewWindow `
@@ -112,7 +122,7 @@ function Start-GrpcServer([bool] $WithKafka) {
         Stop-GrpcServer $proc
         throw "gRPC server did not start: see results\grpc-server.log"
     }
-    Write-Step "gRPC server started on port $GrpcPort (process $($proc.Id), Kafka: $WithKafka)"
+    Write-Step "gRPC server started on port $GrpcPort with mTLS (process $($proc.Id), Kafka: $WithKafka)"
     return $proc
 }
 
@@ -125,6 +135,7 @@ function Start-BackgroundGrpcServer([bool] $WithKafka) {
     Stop-BackgroundGrpcServer
     if (Test-Port $GrpcPort) { throw "Port $GrpcPort is already in use: stop the gRPC server running there first." }
     Update-GrpcCode
+    Update-Certs
     New-Item -ItemType Directory -Force $Results | Out-Null
     $kafkaServers = if ($WithKafka) { "localhost:9092" } else { "" }
     $line = "cmd.exe /c `"set PYTHONUTF8=1&& set GRPC_PORT=$GrpcPort&& set KAFKA_BOOTSTRAP_SERVERS=$kafkaServers&& " +
@@ -138,7 +149,7 @@ function Start-BackgroundGrpcServer([bool] $WithKafka) {
         Stop-BackgroundGrpcServer
         throw "gRPC server did not start: see results\grpc-server.log"
     }
-    Write-Step "gRPC server started in the background on port $GrpcPort (process $($created.ProcessId), Kafka: $WithKafka)"
+    Write-Step "gRPC server started in the background on port $GrpcPort with mTLS (process $($created.ProcessId), Kafka: $WithKafka)"
 }
 
 function Stop-BackgroundGrpcServer {
@@ -375,6 +386,7 @@ switch ($Command) {
         & $Py -m pip install -r requirements.txt --quiet
         if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
         Update-GrpcCode
+        Update-Certs
         Write-Step "Setup complete. Try: .\run.ps1 test grpc"
     }
     "up" { if (-not $Target) { throw "Say which group: es, kafka or all." }; Start-Stack $Target }
@@ -389,8 +401,9 @@ switch ($Command) {
         }
     }
     "logs" { if ($Target) { docker compose --profile all logs -f --tail 100 $Target } else { docker compose --profile all logs -f --tail 100 } }
+    "certs" { Assert-Venv; Update-Certs ($Target -eq "renew") }
     "grpc-server" {
-        Assert-Venv; Update-GrpcCode
+        Assert-Venv; Update-GrpcCode; Update-Certs
         if ($Kafka) { $env:KAFKA_BOOTSTRAP_SERVERS = "localhost:9092" }
         & $Py grpc-service\server\employee_server.py
     }
@@ -451,5 +464,5 @@ switch ($Command) {
     "health" { Assert-Venv; exit (Invoke-HealthCheck) }
     "xray-tags" { Assert-Venv; Add-XrayTags $Target }
     "xray-create" { Assert-Venv; New-XrayTests $Target }
-    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 30) | Select-Object -Skip 1 -First 28 }
+    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 31) | Select-Object -Skip 1 -First 29 }
 }

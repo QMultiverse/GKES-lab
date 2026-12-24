@@ -314,3 +314,28 @@ TC015: Performance Test - Multiple Operations
     END
     
     Log    Performance test completed successfully
+
+TC016: Plain Text Connection Is Refused
+    [Documentation]    The server only speaks TLS: a client without TLS cannot connect
+    [Tags]    security    tls    grpc
+    GRPC Connection Should Be Refused    plain text    ${GRPC_HOST}    ${GRPC_PORT}
+
+TC017: Client Without Certificate Is Refused
+    [Documentation]    Mutual TLS: the server refuses a TLS client that shows no certificate
+    [Tags]    security    mtls    grpc
+    GRPC Connection Should Be Refused    no client certificate    ${GRPC_HOST}    ${GRPC_PORT}
+
+TC018: Client Certificate From Another CA Is Refused
+    [Documentation]    The server accepts only client certificates signed by the lab CA
+    [Tags]    security    mtls    grpc
+    GRPC Connection Should Be Refused    untrusted client certificate    ${GRPC_HOST}    ${GRPC_PORT}
+
+TC019: Server Certificate From Another CA Is Not Trusted
+    [Documentation]    The client checks the server: it refuses a server whose certificate its CA did not sign
+    [Tags]    security    tls    grpc
+    GRPC Connection Should Be Refused    untrusted server certificate    ${GRPC_HOST}    ${GRPC_PORT}
+
+TC020: Server Certificate For Another Name Is Not Trusted
+    [Documentation]    The client checks the server's certificate is for the name it connects to
+    [Tags]    security    tls    grpc
+    GRPC Connection Should Be Refused    wrong server name    ${GRPC_HOST}    ${GRPC_PORT}

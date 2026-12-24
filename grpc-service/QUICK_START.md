@@ -20,7 +20,8 @@ This creates `.venv`, installs the requirements and generates the gRPC code from
 .\run.ps1 test grpc
 ```
 
-This starts the gRPC server on port 50051, runs the 15 tests and stops the server again.
+This makes the lab certificates if needed, starts the gRPC server on port 50051 (mutual TLS), runs the 20 tests
+and stops the server again.
 
 Only the smoke tests, or a single test:
 

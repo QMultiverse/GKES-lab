@@ -30,6 +30,9 @@ report.html
 *credentials*.json
 *.pem
 *.key
+*.crt
+# The lab certificates and keys (.\run.ps1 certs makes them on each machine)
+certs/
 
 # --- Editors and OS -------------------------------------------------------------------------------
 .idea/
