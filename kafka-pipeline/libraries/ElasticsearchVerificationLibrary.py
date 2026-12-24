@@ -1,6 +1,6 @@
 """
 Elasticsearch Verification Library for Robot Framework
-Used to verify that Kafka messages made it to Elasticsearch via Logstash
+Used to verify that Kafka messages made it to Elasticsearch via the Java consumer
 """
 
 from elasticsearch import Elasticsearch
@@ -235,7 +235,7 @@ class ElasticsearchVerificationLibrary:
     
     def verify_pipeline_metadata(self, message):
         """
-        Verify that Logstash pipeline metadata exists
+        Verify that the pipeline metadata exists
         
         Args:
             message: Message dict

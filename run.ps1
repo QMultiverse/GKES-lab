@@ -7,7 +7,7 @@
   down                       stop all containers (data kept)
   clean                      stop all containers and delete their data
   status                     show containers and service health
-  logs [service]             follow container logs (elasticsearch, kafka, logstash, ...)
+  logs [service]             follow container logs (elasticsearch, kafka, kafka-consumer, ...)
   grpc-server [-Kafka]       run the gRPC server in this window (-Kafka: publish events to Kafka)
   test <suite> [robot args]  run one suite: grpc | es | kafka | e2e | all
                              e.g. .\run.ps1 test grpc --include smoke
@@ -64,7 +64,9 @@ function Test-Port([int] $Port) {
 function Start-Stack([string] $Group) {
     if ($Group -notin @("es", "kafka", "all")) { throw "Unknown group '$Group': use es, kafka or all." }
     Write-Step "Starting Docker group '$Group' (first time downloads images, which takes a few minutes)"
-    docker compose --profile $Group up -d --wait | Out-Host
+    # --build: rebuilds the Java consumer image when its code changed (cached otherwise);
+    # --remove-orphans: removes containers of services no longer in docker-compose.yml (the old Logstash)
+    docker compose --profile $Group up -d --build --remove-orphans --wait | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Docker group '$Group' did not become healthy: try .\run.ps1 logs" }
 }
 
@@ -151,7 +153,7 @@ function Invoke-Suite([string] $Suite) {
         "es" { Start-Stack "es"; return Invoke-Robot $s.Name $Suite $s.Tests }
         "kafka" {
             if ("es" -in (Get-SkippedServices)) {
-                # Only the Kafka-only tests run: start Kafka (and its topics), not Elasticsearch and Logstash
+                # Only the Kafka-only tests run: start Kafka (and its topics), not Elasticsearch and the consumer
                 Start-KafkaOnly
             } else {
                 Start-Stack "kafka"
@@ -195,7 +197,7 @@ function Invoke-HealthCheck {
     $services = [ordered]@{}
     foreach ($suite in @("grpc", "es", "kafka")) {
         # Each service on its own: Kafka's health check (tagged kafka only) runs with "--skip es", so it needs
-        # neither Elasticsearch nor Logstash
+        # neither Elasticsearch nor the consumer
         $script:RobotArgs = if ($suite -eq "kafka") { $baseArgs + @("--skip", "es") } else { $baseArgs }
         $output = Join-Path $Results "$suite\output.xml"
         Remove-Item $output -ErrorAction SilentlyContinue
@@ -285,7 +287,7 @@ switch ($Command) {
     "status" {
         docker compose --profile all ps
         Write-Host ""
-        foreach ($s in @(@("Elasticsearch", 9200), @("Kafka", 9092), @("Logstash API", 9600), @("gRPC server", $GrpcPort), @("Kibana", 5601), @("Kafka UI", 8081))) {
+        foreach ($s in @(@("Elasticsearch", 9200), @("Kafka", 9092), @("gRPC server", $GrpcPort), @("Kibana", 5601), @("Kafka UI", 8081))) {
             $state = if (Test-Port $s[1]) { "up" } else { "down" }
             "{0,-14} localhost:{1,-5} {2}" -f $s[0], $s[1], $state
         }

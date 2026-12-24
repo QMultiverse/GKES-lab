@@ -1,4 +1,4 @@
-// Jenkins pipeline: Robot tests for the Kafka -> Logstash -> Elasticsearch pipeline.
+// Jenkins pipeline: Robot tests for the Kafka -> Java consumer -> Elasticsearch pipeline.
 // Results go to Xray Test Set "Kafka pipeline", as a new Test Execution in the TEST_PLAN Test Plan.
 // The stages are in jenkins/lab-pipeline.groovy; job setup is in jenkins/README.md.
 

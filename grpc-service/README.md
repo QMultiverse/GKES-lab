@@ -72,7 +72,7 @@ The server listens on port **50051** (`GRPC_PORT` changes it; the tests use `${G
 When `KAFKA_BOOTSTRAP_SERVERS` is set (`.\run.ps1 grpc-server -Kafka` sets it to `localhost:9092`), every
 create, update and delete is published as JSON to the `grpc-employee-events` topic (`KAFKA_EMPLOYEE_TOPIC`
 changes it). The event carries `event_type` (`employee_created`, `employee_updated` or `employee_deleted`)
-and the employee's fields. Logstash indexes the events in `kafka-messages-grpc-employee-events-<date>`.
+and the employee's fields. The Java consumer (kafka-pipeline/consumer-java) indexes the events in `kafka-messages-grpc-employee-events-<date>`.
 
 Publishing never makes a gRPC call fail: if Kafka is not set or cannot be reached, the service works exactly
 as without it and logs a warning.

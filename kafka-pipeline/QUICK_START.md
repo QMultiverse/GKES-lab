@@ -1,6 +1,6 @@
 # Kafka pipeline: quick start
 
-Run the Kafka → Logstash → Elasticsearch tests in three steps. Everything is run from the **repository root**.
+Run the Kafka → Java consumer → Elasticsearch tests in three steps. Everything is run from the **repository root**.
 Details are in [README.md](README.md).
 
 **You need:** Windows with Docker Desktop running, and Python 3.13.
@@ -20,7 +20,7 @@ This creates `.venv` and installs the requirements. (If PowerShell scripts are b
 .\run.ps1 test kafka
 ```
 
-This starts Kafka, Logstash and Elasticsearch from the root `docker-compose.yml`, waits until they are
+This starts Kafka, the Java consumer and Elasticsearch from the root `docker-compose.yml`, waits until they are
 healthy, and runs the 15 tests. The first time, Docker downloads the images, which takes a few minutes.
 
 Only the smoke tests:
@@ -51,6 +51,6 @@ Only the smoke tests:
 | Symptom | Try |
 |---|---|
 | A service is not healthy | `.\run.ps1 status`, then `.\run.ps1 logs <service>` |
-| Messages don't reach Elasticsearch | `.\run.ps1 logs logstash`; the first message can take 10 to 20 seconds |
+| Messages don't reach Elasticsearch | `.\run.ps1 logs kafka-consumer`; the first messages can take a few seconds |
 | A port is already in use | stop whatever uses 9092, 9200 or 9600, or change the port in `docker-compose.yml` |
 | Old data gets in the way | `.\run.ps1 clean`, then run the tests again |

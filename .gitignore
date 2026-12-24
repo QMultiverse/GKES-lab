@@ -11,6 +11,10 @@ htmlcov/
 # gRPC code generated from grpc-service/protos by ".\run.ps1 setup" (and before each gRPC run)
 grpc-service/generated/
 
+# --- Java ------------------------------------------------------------------------------------------
+# Maven build output of kafka-pipeline/consumer-java
+target/
+
 # --- Test output ----------------------------------------------------------------------------------
 # Robot reports, logs, server logs and Xray previews: produced by every run, kept by Jenkins per build
 results/

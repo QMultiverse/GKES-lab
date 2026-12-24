@@ -12,9 +12,10 @@ to Xray (Jira project `SCRUM`):
 | `lab-all` | `jenkins/Jenkinsfile.all` | grpc, kafka, es, e2e | all four | yes |
 | `lab-healthcheck` | `jenkins/Jenkinsfile.healthcheck` | the `healthcheck` tests of grpc, es, kafka | none (not published) | yes |
 
-Every build: **Setup → Health status → Test: \<suite\> (one stage per suite) → Robot report → Publish to Xray →
-Cleanup** (`jenkins/lab-pipeline.groovy`, shared by all the jobs). See [Health check](#health-check) for how
-unhealthy services skip tests.
+Every build: **Setup → Build: consumer (kafka and e2e jobs) → Health status → Test: \<suite\> (one stage per
+suite) → Robot report → Publish to Xray → Cleanup** (`jenkins/lab-pipeline.groovy`, shared by all the jobs). See [Health check](#health-check) for how
+unhealthy services skip tests. *Build: consumer* runs the Java consumer's JUnit tests with Maven (on the
+agent's PATH) and shows them under *Test Result*; the Kafka suite then builds its Docker image.
 
 `lab-all` runs the suites one after the other: failed tests make the build UNSTABLE and the next suite still
 runs; Docker starts with the first suite that needs it and stops once at the end. Jenkins shows one Robot
@@ -155,7 +156,7 @@ tagged `healthcheck` (the suites' TC001):
 
 A test is skipped when any of its services is unhealthy. So with Elasticsearch down, Kafka TC001–TC003 still
 run: the Kafka suite setup connects to Elasticsearch only when `es` is not skipped, and `run.ps1` starts Kafka
-alone (not Elasticsearch and Logstash). Tag new tests the same way.
+alone (not Elasticsearch and the Java consumer). Tag new tests the same way.
 
 - **`lab-healthcheck`** runs every 10 minutes: `.\run.ps1 health` runs the `healthcheck` tests, each service
   on its own (Kafka's without Elasticsearch), and writes

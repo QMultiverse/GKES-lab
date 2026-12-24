@@ -1,6 +1,6 @@
 # One shared stack for all three projects. Services are grouped by profile, so you start only what you need:
 #   es     Elasticsearch on its own                    (elasticsearch-tests)
-#   kafka  Kafka + Logstash + Elasticsearch            (kafka-pipeline, end-to-end)
+#   kafka  Kafka + Java consumer + Elasticsearch       (kafka-pipeline, end-to-end)
 #   all    everything above plus Kibana and Kafka UI (heavier on memory)
 # The gRPC service needs none of this: it runs as a plain Python process (see run.ps1).
 # Memory limits are kept small on purpose; raise ES_JAVA_OPTS if Elasticsearch runs short.
@@ -58,7 +58,7 @@ services:
       timeout: 10s
       retries: 30
 
-  # One-off: creates the pipeline topics before Logstash subscribes, otherwise Logstash auto-creates them
+  # One-off: creates the pipeline topics before the consumer subscribes, otherwise they would be auto-created
   # with 1 partition and the tests expect employee-events to have 3.
   kafka-init:
     image: apache/kafka:3.9.0
@@ -80,10 +80,12 @@ services:
       KAFKA_HEAP_OPTS: "-Xmx128m"
     restart: "no"
 
-  # Reads the Kafka topics and writes them to Elasticsearch (kafka-pipeline/logstash/pipeline).
-  logstash:
-    image: docker.elastic.co/logstash/logstash:8.17.0
-    container_name: lab-logstash
+  # Reads the Kafka topics and writes them to Elasticsearch: the Java service in kafka-pipeline/consumer-java
+  # (built here from its Dockerfile; healthy once Kafka has assigned it its partitions).
+  kafka-consumer:
+    build: ./kafka-pipeline/consumer-java
+    image: lab-kafka-consumer
+    container_name: lab-kafka-consumer
     profiles: ["kafka", "all"]
     depends_on:
       kafka-init:
@@ -91,20 +93,9 @@ services:
       elasticsearch:
         condition: service_healthy
     environment:
-      LS_JAVA_OPTS: "-Xms256m -Xmx256m"
-      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
-      XPACK_MONITORING_ENABLED: "false"
-    ports:
-      - "9600:9600"
-    volumes:
-      - ./kafka-pipeline/logstash/pipeline:/usr/share/logstash/pipeline:ro
-    command: logstash -f /usr/share/logstash/pipeline/kafka-to-es.conf
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:9600/_node/pipelines/main | grep -q main"]
-      interval: 10s
-      timeout: 5s
-      retries: 30
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+      KAFKA_GROUP_ID: kafka-es-consumer
 
   kibana:
     image: docker.elastic.co/kibana/kibana:8.17.0

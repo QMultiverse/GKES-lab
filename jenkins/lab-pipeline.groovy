@@ -1,6 +1,7 @@
 // Shared pipeline for the lab's suites, loaded by jenkins/Jenkinsfile.<name>, for one suite or several in a row
 // (run), and for the health check job (healthcheck, Jenkinsfile.healthcheck):
-//   setup -> run each Robot suite -> Robot report in Jenkins -> publish each suite to Xray -> stop Docker
+//   setup -> build the Java consumer (kafka, e2e) -> health status -> run each Robot suite -> Robot report
+//   -> publish each suite to Xray -> stop Docker
 //
 //   lab.run(suites: ['grpc'], usesDocker: false)                          one suite (Jenkinsfile.grpc)
 //   lab.run(suites: ['grpc', 'kafka', 'es', 'e2e'], usesDocker: true)     all of them in turn (Jenkinsfile.all)
@@ -49,6 +50,19 @@ def run(Map cfg) {
                     }
                     .\\run.ps1 setup
                 '''
+            }
+
+            // The Java Kafka -> Elasticsearch consumer: its unit tests run before any suite that needs it
+            // (run.ps1 then builds its Docker image when the suite starts the kafka group)
+            if (suites.contains('kafka') || suites.contains('e2e')) {
+                stage('Build: consumer') {
+                    try {
+                        powershell 'mvn -B -f kafka-pipeline\\consumer-java\\pom.xml clean test'
+                    } finally {
+                        junit testResults: 'kafka-pipeline/consumer-java/target/surefire-reports/*.xml',
+                              allowEmptyResults: true
+                    }
+                }
             }
 
             // Services whose health check failed in the last lab-healthcheck run: their tests are skipped

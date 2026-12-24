@@ -3,7 +3,7 @@ Optional link from the gRPC employee service to Kafka.
 
 When KAFKA_BOOTSTRAP_SERVERS is set (for example localhost:9092), every create, update and delete is
 published as a JSON event to the topic in KAFKA_EMPLOYEE_TOPIC (default grpc-employee-events).
-Logstash then writes it to Elasticsearch, index kafka-messages-grpc-employee-events-<date>.
+The Java consumer (kafka-pipeline/consumer-java) then writes it to Elasticsearch, index kafka-messages-grpc-employee-events-<date>.
 
 When the variable is not set, or Kafka cannot be reached, the service runs on its own exactly as before:
 publishing is a side effect and never makes a gRPC call fail.
