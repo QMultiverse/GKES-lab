@@ -14,12 +14,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import requests
 import robot
 
 from xray_publisher import __main__ as cli
 from xray_publisher.publisher import Publisher, build_import_payload, dry_run
 from xray_publisher.robot_results import identity_label, read_output
 from xray_publisher.robot_tags import add_key_tags, robot_tests
+from xray_publisher.xray_client import XrayClient, XrayError
 
 SUITE = """\
 *** Test Cases ***
@@ -404,6 +406,86 @@ class PayloadTests(RobotFixture):
     def test_dry_run_marks_unknown_keys(self):
         data = dry_run(self.output, "SCRUM", "Set", "Plan", "s", "d")
         self.assertTrue(data["tests"][0]["key"].startswith("<rf-"))
+
+
+class FakeResponse:
+    def __init__(self, status, body=None):
+        self.status_code = status
+        self.body = body if body is not None else {}
+        self.text = json.dumps(self.body)
+
+    def json(self):
+        return self.body
+
+
+class FakeSession:
+    """Answers POSTs from a list: a FakeResponse, or an exception to raise."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.headers = {}
+        self.posts = []
+
+    def post(self, url, json=None, timeout=None):
+        self.posts.append(url)
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class RetryTests(unittest.TestCase):
+    def client(self, answers):
+        """An XrayClient past authentication, on a fake session."""
+        client = XrayClient.__new__(XrayClient)
+        client.base_url, client.timeout, client.session = "https://xray.test", 5, FakeSession(answers)
+        return client
+
+    def setUp(self):
+        patcher = mock.patch("xray_publisher.xray_client.time.sleep")
+        self.sleep = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.stderr = mock.patch("sys.stderr").start()
+        self.addCleanup(mock.patch.stopall)
+
+    def test_safe_calls_are_retried_after_temporary_failures(self):
+        ok = FakeResponse(200, {"data": {"getTests": {"total": 0, "results": []}}})
+        client = self.client([FakeResponse(502), requests.ConnectionError("reset"), ok])
+        self.assertEqual(client.find_tests("project = SCRUM"), [])
+        self.assertEqual(len(client.session.posts), 3)
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [5, 15])
+
+    def test_safe_calls_give_up_after_three_attempts(self):
+        client = self.client([FakeResponse(503)] * 3)
+        with self.assertRaisesRegex(XrayError, r"unavailable \(HTTP 503\).*not the credentials"):
+            client.set_definition("42", "text")
+        self.assertEqual(len(client.session.posts), 3)
+
+    def test_calls_that_create_something_are_never_repeated(self):
+        for call in (lambda c: c.import_execution({"tests": []}),
+                     lambda c: c.create_test("SCRUM", "t", "d", [], "Robot", "def"),
+                     lambda c: c.add_evidence("run-1", "log.html", "text/html", "")):
+            client = self.client([FakeResponse(502), FakeResponse(200, {"data": {}})])
+            with self.assertRaisesRegex(XrayError, "not repeated automatically"):
+                call(client)
+            self.assertEqual(len(client.session.posts), 1)
+        self.sleep.assert_not_called()
+
+    def test_errors_that_are_not_temporary_fail_at_once(self):
+        client = self.client([FakeResponse(400, {"error": "bad"})])
+        with self.assertRaisesRegex(XrayError, "HTTP 400"):
+            client.find_tests("project = SCRUM")
+        self.assertEqual(len(client.session.posts), 1)
+
+    def test_authentication_messages(self):
+        with mock.patch("xray_publisher.xray_client.requests.Session",
+                        return_value=FakeSession([FakeResponse(401)])):
+            with self.assertRaisesRegex(XrayError, "check the client ID and secret"):
+                XrayClient("id", "secret", base_url="https://xray.test")
+        with mock.patch("xray_publisher.xray_client.requests.Session",
+                        return_value=FakeSession([FakeResponse(502)] * 3)):
+            with self.assertRaisesRegex(XrayError, "unavailable.*not the credentials"):
+                XrayClient("id", "secret", base_url="https://xray.test")
 
 
 if __name__ == "__main__":

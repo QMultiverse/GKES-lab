@@ -47,9 +47,17 @@ class JiraClient:
             response = requests.post(f"{self.base_url}/rest/api/3/issue/{issue_key}/attachments",
                                      auth=self.auth, files=files, timeout=self.timeout,
                                      headers={"X-Atlassian-Token": "no-check", "Accept": "application/json"})
+        except (requests.ConnectionError, requests.Timeout) as error:
+            raise JiraError(f"Jira is unavailable ({type(error).__name__}) for attaching to {issue_key}: not "
+                            "repeated automatically, as the files could be attached twice. The results are in "
+                            "Xray; try the build again later.") from error
         finally:
             for _, (_, handle, _) in files:
                 handle.close()
+        if response.status_code in (502, 503, 504):
+            raise JiraError(f"Jira is unavailable (HTTP {response.status_code}) for attaching to {issue_key}: a "
+                            "problem on Atlassian's side, not the credentials. The results are in Xray; try the "
+                            "build again later.")
         if response.status_code == 401:
             raise JiraError("Jira rejected the credentials (HTTP 401): check the jira-api credential's email "
                             "and API token, and that the token has not expired.")

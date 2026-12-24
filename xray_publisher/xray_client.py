@@ -5,6 +5,8 @@ evidence) and the Xray JSON results import. Query and mutation names follow the 
 
 import json
 import os
+import sys
+import time
 from pathlib import Path
 
 import requests
@@ -12,9 +14,22 @@ import requests
 DEFAULT_BASE_URL = "https://xray.cloud.getxray.app"
 PAGE = 100  # the most Xray returns per GraphQL page
 
+# Temporary failures (Xray's gateway or a network hiccup) are retried, but only for calls that are safe to repeat:
+# reads, updates that set a value, and adding tests to a set or plan. Calls that create something (tests, Test
+# Sets, Test Plans, evidence, the results import) are never repeated: if the first attempt went through and only
+# its answer was lost, a second one would make a duplicate.
+TEMPORARY_STATUS = {502, 503, 504}
+RETRY_DELAYS = (5, 15)  # seconds before the 2nd and 3rd attempt
+
 
 class XrayError(RuntimeError):
     pass
+
+
+def unavailable_message(what, status=None, error=None):
+    cause = f"HTTP {status}" if status else type(error).__name__ if error else "no answer"
+    return f"Xray is unavailable ({cause}) for {what}: a problem on Xray's side or the network, not the " \
+           f"credentials. Try the build again later."
 
 
 def load_credentials():
@@ -38,18 +53,42 @@ class XrayClient:
         self.base_url = (base_url or os.environ.get("XRAY_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
         self.timeout = timeout
         self.session = requests.Session()
-        response = self.session.post(f"{self.base_url}/api/v2/authenticate", timeout=timeout,
-                                     json={"client_id": client_id, "client_secret": client_secret})
-        if response.status_code != 200:
+        response = self._post("/api/v2/authenticate", {"client_id": client_id, "client_secret": client_secret},
+                              "authentication", retry=True)
+        if response.status_code in (400, 401, 403):
             raise XrayError(f"Xray authentication failed (HTTP {response.status_code}): check the client ID and "
-                            f"secret, and that the API key has not expired. {response.text[:300]}")
+                            f"secret, and that the API key has not expired.")
+        if response.status_code != 200:
+            raise XrayError(f"Xray authentication failed (HTTP {response.status_code}): {response.text[:300]}")
         self.session.headers["Authorization"] = f"Bearer {response.json()}"
+
+    def _post(self, path, payload, what, retry):
+        """POST to Xray. With retry, temporary failures are tried up to three times; without, they fail at once.
+        Raises XrayError when Xray stays unavailable; returns the response otherwise."""
+        attempts = len(RETRY_DELAYS) + 1 if retry else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                response = self.session.post(f"{self.base_url}{path}", json=payload, timeout=self.timeout)
+                problem = None if response.status_code not in TEMPORARY_STATUS else \
+                    unavailable_message(what, status=response.status_code)
+            except (requests.ConnectionError, requests.Timeout) as error:
+                problem = unavailable_message(what, error=error)
+            if problem is None:
+                return response
+            if attempt == attempts:
+                raise XrayError(problem if retry else problem + " (not repeated automatically: it could have "
+                                "gone through, and repeating it could create a duplicate)")
+            delay = RETRY_DELAYS[attempt - 1]
+            print(f"  {problem.split(':')[0]}: trying again in {delay} s (attempt {attempt + 1} of {attempts})",
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
 
     # --- GraphQL ---------------------------------------------------------------------------------
 
-    def graphql(self, query, variables=None):
-        response = self.session.post(f"{self.base_url}/api/v2/graphql", timeout=self.timeout,
-                                     json={"query": query, "variables": variables or {}})
+    def graphql(self, query, variables=None, retry=False):
+        """retry: only for queries and for mutations that are safe to repeat (see TEMPORARY_STATUS)."""
+        response = self._post("/api/v2/graphql", {"query": query, "variables": variables or {}},
+                              "a GraphQL call", retry)
         if response.status_code != 200:
             raise XrayError(f"Xray GraphQL call failed (HTTP {response.status_code}): {response.text[:500]}")
         body = response.json()
@@ -60,7 +99,7 @@ class XrayClient:
     def _paged(self, field, query, jql):
         results, start = [], 0
         while True:
-            page = self.graphql(query, {"jql": jql, "limit": PAGE, "start": start})[field]
+            page = self.graphql(query, {"jql": jql, "limit": PAGE, "start": start}, retry=True)[field]
             results += page["results"]
             start += len(page["results"])
             if not page["results"] or start >= page["total"]:
@@ -109,16 +148,17 @@ class XrayClient:
         self.graphql("""
             mutation($issueId: String!, $name: String) {
               updateTestType(issueId: $issueId, testType: { name: $name }) { issueId }
-            }""", {"issueId": issue_id, "name": name})
+            }""", {"issueId": issue_id, "name": name}, retry=True)
 
     def remove_all_steps(self, issue_id):
-        self.graphql("mutation($issueId: String!) { removeAllTestSteps(issueId: $issueId) }", {"issueId": issue_id})
+        self.graphql("mutation($issueId: String!) { removeAllTestSteps(issueId: $issueId) }", {"issueId": issue_id},
+                     retry=True)
 
     def set_definition(self, issue_id, definition):
         self.graphql("""
             mutation($issueId: String!, $definition: String!) {
               updateUnstructuredTestDefinition(issueId: $issueId, unstructured: $definition) { issueId }
-            }""", {"issueId": issue_id, "definition": definition})
+            }""", {"issueId": issue_id, "definition": definition}, retry=True)
 
     def create_test_set(self, project_key, summary, test_issue_ids, description=""):
         data = self.graphql("""
@@ -132,7 +172,7 @@ class XrayClient:
         return self.graphql("""
             mutation($issueId: String!, $ids: [String]!) {
               addTestsToTestSet(issueId: $issueId, testIssueIds: $ids) { addedTests warning }
-            }""", {"issueId": issue_id, "ids": test_issue_ids})["addTestsToTestSet"]
+            }""", {"issueId": issue_id, "ids": test_issue_ids}, retry=True)["addTestsToTestSet"]
 
     def create_test_plan(self, project_key, summary, test_issue_ids, description=""):
         data = self.graphql("""
@@ -146,7 +186,7 @@ class XrayClient:
         return self.graphql("""
             mutation($issueId: String!, $ids: [String]!) {
               addTestsToTestPlan(issueId: $issueId, testIssueIds: $ids) { addedTests warning }
-            }""", {"issueId": issue_id, "ids": test_issue_ids})["addTestsToTestPlan"]
+            }""", {"issueId": issue_id, "ids": test_issue_ids}, retry=True)["addTestsToTestPlan"]
 
     # --- Test runs -------------------------------------------------------------------------------
 
@@ -159,7 +199,7 @@ class XrayClient:
                   getTestRuns(testExecIssueIds: $ids, limit: $limit, start: $start) {
                     total results { id test { issueId } }
                   }
-                }""", {"ids": [test_execution_issue_id], "limit": PAGE, "start": start})["getTestRuns"]
+                }""", {"ids": [test_execution_issue_id], "limit": PAGE, "start": start}, retry=True)["getTestRuns"]
             runs.update({r["test"]["issueId"]: r["id"] for r in page["results"]})
             start += len(page["results"])
             if not page["results"] or start >= page["total"]:
@@ -176,7 +216,7 @@ class XrayClient:
     def import_execution(self, payload):
         """Xray JSON format: creates a Test Execution with the results. Returns {id, key, self}
         (self goes through Atlassian's API gateway, not the Jira site: see jira_client)."""
-        response = self.session.post(f"{self.base_url}/api/v2/import/execution", json=payload, timeout=self.timeout)
+        response = self._post("/api/v2/import/execution", payload, "the results import", retry=False)
         if response.status_code != 200:
             raise XrayError(f"Xray results import failed (HTTP {response.status_code}): {response.text[:1000]}")
         return response.json()
