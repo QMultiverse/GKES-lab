@@ -42,6 +42,17 @@ class ElasticsearchBulkWriterTest {
     }
 
     @Test
+    void indexTemplateMapsTheDateAndNumberFieldsOfEveryKafkaIndex() throws Exception {
+        var template = json.readTree(ElasticsearchBulkWriter.indexTemplate());
+        assertEquals("kafka-messages-*", template.path("index_patterns").get(0).asText());
+        var fields = template.path("template").path("mappings").path("properties");
+        assertEquals("date", fields.path("@timestamp").path("type").asText());
+        assertEquals("date", fields.path("processed_at").path("type").asText());
+        assertEquals("float", fields.path("salary").path("type").asText());
+        assertEquals("long", fields.path("age").path("type").asText());
+    }
+
+    @Test
     void successfulBatchHasNothingRejected() {
         var outcome = writer.outcome(200, "{\"errors\": false, \"items\": []}");
         assertFalse(outcome.retry());

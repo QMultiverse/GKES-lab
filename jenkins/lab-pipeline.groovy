@@ -185,10 +185,11 @@ def publish(String suite) {
 }
 
 // The last lab-healthcheck result (Copy Artifact plugin), as [unhealthy: ['kafka', ...], note: '...'].
-// No result, or one older than HEALTHCHECK_MAX_AGE_MINUTES (default 20): nothing is skipped, every test runs.
+// No result, or one older than HEALTHCHECK_MAX_AGE_MINUTES (default 70, for the hourly lab-healthcheck): nothing is
+// skipped, every test runs.
 def healthStatus() {
     String job = env.HEALTHCHECK_JOB ?: 'lab-healthcheck'
-    int maxAge = (params.HEALTHCHECK_MAX_AGE_MINUTES ?: env.HEALTHCHECK_MAX_AGE_MINUTES ?: '20') as Integer
+    int maxAge = (params.HEALTHCHECK_MAX_AGE_MINUTES ?: env.HEALTHCHECK_MAX_AGE_MINUTES ?: '70') as Integer
     powershell 'Remove-Item -Recurse -Force health-status -ErrorAction SilentlyContinue; exit 0'
     copyArtifacts(projectName: job, selector: lastCompleted(), filter: 'results/healthcheck.json',
                   target: 'health-status', flatten: true, optional: true)
@@ -232,7 +233,7 @@ def healthStatus() {
 
 // The lab-healthcheck job (Jenkinsfile.healthcheck): runs the healthcheck tests of grpc, es and kafka and archives
 // results/healthcheck.json for the other jobs. Nothing goes to Xray: the same tests are published by the suite jobs.
-// Meant to run every 10 minutes (Build periodically), with STOP_DOCKER unticked so the stack stays up.
+// Meant to run hourly (Build periodically), with STOP_DOCKER unticked so the stack stays up.
 def healthcheck() {
     currentBuild.displayName = "#${currentBuild.number}"
     int rc = 0

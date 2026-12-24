@@ -1,0 +1,15 @@
+{
+  "index_patterns": ["kafka-messages-*"],
+  "priority": 100,
+  "template": {
+    "mappings": {
+      "properties": {
+        "@timestamp":   { "type": "date" },
+        "processed_at": { "type": "date" },
+        "salary":       { "type": "float" },
+        "age":          { "type": "long" }
+      }
+    }
+  },
+  "_meta": { "description": "Kafka messages indexed by kafka-pipeline/consumer-java; other fields are mapped dynamically" }
+}

@@ -120,7 +120,7 @@ The parameters are configured here in Jenkins, not in the pipeline script: `lab-
 `properties()`, which would overwrite them.
 
 `lab-healthcheck` (copy of `lab-grpc`, Script Path `jenkins/Jenkinsfile.healthcheck`) also needs:
-- **Build Triggers → Build periodically**: `H/10 * * * *` (every 10 minutes)
+- **Build Triggers → Build periodically**: `H/60 * * * *` (hourly)
 - **Permission to Copy Artifact**: ticked, projects `lab-*`, so the suite jobs may read its result
 - Parameter **`STOP_DOCKER` unticked**, so the stack stays up between runs (the suite jobs' Cleanup still stops
   it; the next health check starts it again). `LAB_ENVIRONMENT`, `TEST_PLAN` and `PUBLISH_TO_XRAY` are not used.
@@ -158,7 +158,7 @@ A test is skipped when any of its services is unhealthy. So with Elasticsearch d
 run: the Kafka suite setup connects to Elasticsearch only when `es` is not skipped, and `run.ps1` starts Kafka
 alone (not Elasticsearch and the Java consumer). Tag new tests the same way.
 
-- **`lab-healthcheck`** runs every 10 minutes: `.\run.ps1 health` runs the `healthcheck` tests, each service
+- **`lab-healthcheck`** runs hourly: `.\run.ps1 health` runs the `healthcheck` tests, each service
   on its own (Kafka's without Elasticsearch), and writes
   `results/healthcheck.json` (time, and per service PASS or FAIL), which the job archives. Its build is red when
   a service is unhealthy; its description lists each service's status. Nothing is published to Xray: the same
@@ -168,7 +168,7 @@ alone (not Elasticsearch and the Java consumer). Tag new tests the same way.
   marks the tests tagged with it **SKIP** without running them; `run.ps1` starts only what the remaining tests
   need (nothing, for a fully skipped suite). The stage and the build turn **yellow (UNSTABLE)** with e.g.
   "15 kafka tests skipped: es failed the health check (lab-healthcheck, 4 min ago)".
-- **No result, or one older than `HEALTHCHECK_MAX_AGE_MINUTES`** (default 20; set it as a job parameter or a
+- **No result, or one older than `HEALTHCHECK_MAX_AGE_MINUTES`** (default 70, to suit the hourly schedule; set it as a job parameter or a
   global variable to change it): nothing is skipped, every test runs.
 - **Xray**: skipped tests are left out of the import; a suite whose tests were all skipped publishes nothing,
   and the build description says "skipped, nothing published".
@@ -177,7 +177,7 @@ alone (not Elasticsearch and the Java consumer). Tag new tests the same way.
 ### Testing with a simulated outage
 Run `lab-healthcheck` with **Build with Parameters → `SIMULATE_UNHEALTHY` = `grpc`** (or `es`, `kafka`): that
 service's TC001 fails with "Simulated grpc outage", the build is red and named "simulated grpc outage", and
-`healthcheck.json` records it. Then run a suite job within 20 minutes: its Health status stage reports the
+`healthcheck.json` records it. Then run a suite job within 70 minutes: its Health status stage reports the
 simulated outage and the tests tagged with that service are skipped. It only affects `lab-healthcheck`: the suite
 jobs' own TC001 never fails because of it. The next scheduled run uses the default `none`, which ends the
 outage. Locally: `$env:SIMULATE_UNHEALTHY = "grpc"; .\run.ps1 health`.

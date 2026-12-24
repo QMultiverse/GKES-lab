@@ -6,7 +6,8 @@ import org.slf4j.LoggerFactory;
 
 import java.nio.file.Files;
 
-/** Starts the Kafka to Elasticsearch consumer: waits for Elasticsearch, then consumes until stopped. */
+/** Starts the Kafka to Elasticsearch consumer: waits for Elasticsearch, puts the index template, then consumes
+ * until stopped. */
 public final class App {
 
     private static final Logger log = LoggerFactory.getLogger(App.class);
@@ -23,6 +24,12 @@ public final class App {
             log.info("Waiting for Elasticsearch at {}", settings.elasticsearchUrl());
             Thread.sleep(2_000);
         }
+        while (!writer.putIndexTemplate()) {
+            log.warn("Elasticsearch did not accept the index template '{}': trying again",
+                    ElasticsearchBulkWriter.TEMPLATE_NAME);
+            Thread.sleep(2_000);
+        }
+        log.info("Index template '{}' in place for kafka-messages-*", ElasticsearchBulkWriter.TEMPLATE_NAME);
 
         KafkaToElasticsearch consumer = new KafkaToElasticsearch(settings, new EventTransformer(json), writer);
         Thread loop = new Thread(consumer, "kafka-to-elasticsearch");

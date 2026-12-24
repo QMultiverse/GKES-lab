@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -51,6 +53,40 @@ public final class ElasticsearchBulkWriter {
                     HttpRequest.newBuilder(URI.create(baseUrl + "/")).timeout(Duration.ofSeconds(5)).GET().build(),
                     HttpResponse.BodyHandlers.discarding());
             return response.statusCode() == 200;
+        } catch (IOException e) {
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    public static final String TEMPLATE_NAME = "kafka-messages";
+
+    /** The index template for kafka-messages-* (src/main/resources/index-template.json). */
+    static String indexTemplate() {
+        try (InputStream in = ElasticsearchBulkWriter.class.getResourceAsStream("/index-template.json")) {
+            if (in == null) {
+                throw new IllegalStateException("index-template.json is missing from the jar");
+            }
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not read index-template.json", e);
+        }
+    }
+
+    /**
+     * Creates or updates the index template, so every new kafka-messages-* index has its date and number
+     * fields mapped from the start (not guessed from the first document). True when Elasticsearch accepted it.
+     */
+    public boolean putIndexTemplate() {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/_index_template/" + TEMPLATE_NAME))
+                .timeout(Duration.ofSeconds(10))
+                .header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString(indexTemplate()))
+                .build();
+        try {
+            return http.send(request, HttpResponse.BodyHandlers.discarding()).statusCode() == 200;
         } catch (IOException e) {
             return false;
         } catch (InterruptedException e) {
