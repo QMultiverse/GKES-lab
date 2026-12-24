@@ -31,8 +31,9 @@ the data.
 
 ## Test data
 
-The tests use the index `test-employee-index` (`${TEST_INDEX}` in the suite), and delete and recreate it as
-they go. Two data sources:
+Each test works in **its own index**, `test-employee-index-<test>` (e.g. `test-employee-index-tc003`, set as
+`${TEST_INDEX}` by the suite's Test Setup `Use Own Test Index`), and deletes it afterwards. So tests never touch
+each other's data and can run in parallel. Two data sources:
 - `resources/sample_employees.csv`: 10 employees with `name, age, email, department, salary, hire_date`
 - a 5-row sample DataFrame built in the library (`Create Sample Dataframe`)
 
@@ -69,11 +70,17 @@ From `keywords/es.robot`: `Setup Elasticsearch Connection`, `Teardown Elasticsea
 The connection settings are `${ES_HOST}` (localhost) and `${ES_PORT}` (9200) in `keywords/es.robot`. The
 Python client's major version must match the server's (8.x): see `requirements.txt`.
 
+## Running tests in parallel
+
+Tests are independent of each other, so `.\run.ps1 test es --parallel 4` runs them in 4 processes with
+Pabot. In Jenkins the `PARALLEL_TESTS` parameter sets the number (default 1). On this small suite it is not
+much faster: each process has to start Robot and connect first.
+
 ## Looking at the data
 
 ```powershell
 curl.exe "http://localhost:9200/_cat/indices?v"
-curl.exe "http://localhost:9200/test-employee-index/_search?pretty&size=5"
+curl.exe "http://localhost:9200/test-employee-index-*/_search?pretty&size=5"   # only while a test runs
 ```
 
 For Kibana (http://localhost:5601), start everything with `.\run.ps1 up all`.

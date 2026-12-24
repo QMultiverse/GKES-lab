@@ -1,6 +1,6 @@
 """
-Small client for Xray Cloud: authentication, the GraphQL API (tests, test sets, test plans, test run
-evidence) and the Xray JSON results import. Query and mutation names follow the Xray Cloud GraphQL schema.
+Small client for Xray Cloud: authentication, the GraphQL API (tests, test sets, test plans)
+and the Xray JSON results import. Query and mutation names follow the Xray Cloud GraphQL schema.
 """
 
 import json
@@ -15,9 +15,9 @@ DEFAULT_BASE_URL = "https://xray.cloud.getxray.app"
 PAGE = 100  # the most Xray returns per GraphQL page
 
 # Temporary failures (Xray's gateway or a network hiccup) are retried, but only for calls that are safe to repeat:
-# reads, updates that set a value, and adding tests to a set or plan. Calls that create something (tests, Test
-# Sets, Test Plans, evidence, the results import) are never repeated: if the first attempt went through and only
-# its answer was lost, a second one would make a duplicate.
+# reads, updates that set a value, and adding tests to a set or plan. Calls that create something (tests,
+# Test Sets, Test Plans, the results import with its evidence) are never repeated: if the first attempt went
+# through and only its answer was lost, a second one would make a duplicate.
 TEMPORARY_STATUS = {502, 503, 504}
 RETRY_DELAYS = (5, 15)  # seconds before the 2nd and 3rd attempt
 
@@ -189,27 +189,6 @@ class XrayClient:
             }""", {"issueId": issue_id, "ids": test_issue_ids}, retry=True)["addTestsToTestPlan"]
 
     # --- Test runs -------------------------------------------------------------------------------
-
-    def find_test_runs(self, test_execution_issue_id):
-        """The runs in a Test Execution, as {test issue id: run id}."""
-        runs, start = {}, 0
-        while True:
-            page = self.graphql("""
-                query($ids: [String], $limit: Int!, $start: Int) {
-                  getTestRuns(testExecIssueIds: $ids, limit: $limit, start: $start) {
-                    total results { id test { issueId } }
-                  }
-                }""", {"ids": [test_execution_issue_id], "limit": PAGE, "start": start}, retry=True)["getTestRuns"]
-            runs.update({r["test"]["issueId"]: r["id"] for r in page["results"]})
-            start += len(page["results"])
-            if not page["results"] or start >= page["total"]:
-                return runs
-
-    def add_evidence(self, test_run_id, filename, mime_type, data_base64):
-        self.graphql("""
-            mutation($id: String!, $evidence: [AttachmentDataInput]!) {
-              addEvidenceToTestRun(id: $id, evidence: $evidence) { addedEvidence warnings }
-            }""", {"id": test_run_id, "evidence": [{"filename": filename, "mimeType": mime_type, "data": data_base64}]})
 
     # --- Results import --------------------------------------------------------------------------
 

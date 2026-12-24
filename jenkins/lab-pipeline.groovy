@@ -1,16 +1,20 @@
-// Shared pipeline for the lab's suites, loaded by jenkins/Jenkinsfile.<name>, for one suite or several in a row
-// (run), and for the health check job (healthcheck, Jenkinsfile.healthcheck):
-//   setup -> build the Java consumer (kafka, e2e) -> health status -> run each Robot suite -> Robot report
-//   -> publish each suite to Xray -> stop Docker
+// Shared pipeline for the lab's suites, loaded by jenkins/Jenkinsfile.<name>, for one suite or several at the
+// same time (run), and for the health check job (healthcheck, Jenkinsfile.healthcheck):
+//   setup -> build the Java consumer (kafka, e2e) -> health status -> [start services] -> run the Robot suite(s)
+//   -> Robot report -> publish to Xray, in one upload -> stop Docker
 //
 //   lab.run(suites: ['grpc'], usesDocker: false)                          one suite (Jenkinsfile.grpc)
-//   lab.run(suites: ['grpc', 'kafka', 'es', 'e2e'], usesDocker: true)     all of them in turn (Jenkinsfile.all)
+//   lab.run(suites: ['grpc', 'kafka', 'es', 'e2e'], usesDocker: true)     all of them at once (Jenkinsfile.all)
+//
+// Several suites: the services are started once, then the suites run at the same time as parallel stages
+// (Test: grpc, Test: kafka, ...), and their results are merged and published together.
+// Within a suite, PARALLEL_TESTS tests run at the same time (Pabot); the end-to-end tests always run in order.
 //
 // Runs on a Windows agent with Docker Desktop and Python 3.13 (see jenkins/README.md).
-// Xray: each suite's tests go to its own Test Set, and each suite's run becomes its own Test Execution inside
-// the Test Plan named by TEST_PLAN (reused if it exists, created if not). The Python side is xray_publisher.
-// Failed tests make the build UNSTABLE and the next suite still runs; a suite that produced no results at
-// all (e.g. Docker did not start) fails the build after the other suites are published.
+// Xray: one Test Execution per build, inside the Test Plan named by TEST_PLAN (reused if it exists, created if
+// not), with each test in its own suite's Test Set and a log of just that test as its evidence. The Python side
+// is xray_publisher. Failed tests make the build UNSTABLE and the other suites carry on; a suite that produced
+// no results at all (e.g. Docker did not start) fails the build after the others are published.
 //
 // The job's parameters are set in Jenkins (job → Configure → This project is parameterized), not here:
 // this script never calls properties(), because that would overwrite what is configured in Jenkins.
@@ -19,6 +23,7 @@
 //   TEST_PLAN        optional  default Regression
 //   PUBLISH_TO_XRAY  optional  default on
 //   STOP_DOCKER      optional  default on
+//   PARALLEL_TESTS   optional  default 1: how many tests of a suite run at the same time (Pabot)
 
 def run(Map cfg) {
     List suites = cfg.suites
@@ -36,6 +41,10 @@ def run(Map cfg) {
         "TEST_PLAN=${params.TEST_PLAN?.trim() ?: 'Regression'}",
         "XRAY_PROJECT_KEY=${env.XRAY_PROJECT_KEY ?: 'SCRUM'}",
     ]
+    String parallelTests = (params.PARALLEL_TESTS ?: '1').toString().trim()
+    if (!(parallelTests ==~ /[1-9][0-9]*/)) {
+        error "PARALLEL_TESTS is '${parallelTests}': use a whole number, 1 or more"
+    }
     currentBuild.displayName = "#${currentBuild.number} ${environment}"
     // One suite: its own report. Several: run.ps1 combine merges them into results/all.
     String report = suites.size() == 1 ? "results/${suites[0]}" : 'results/all'
@@ -71,28 +80,27 @@ def run(Map cfg) {
                 health = healthStatus()
             }
 
-            for (String suite : suites) {
-                stage("Test: ${suite}") {
-                    withEnv(["LAB_SUITE=${suite}", "LAB_SKIP=${health.unhealthy.join(' ')}"]) {
-                        // Failed tests make the build UNSTABLE and the pipeline carries on, so they still reach Xray
-                        catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
-                            powershell '''
-                                # --skip <service>: Robot skips the tests tagged with it (see the suites' Test Tags)
-                                $skip = @()
-                                foreach ($s in ($env:LAB_SKIP -split ' ' | Where-Object { $_ })) { $skip += @('--skip', $s) }
-                                .\\run.ps1 test $env:LAB_SUITE --variable "LAB_ENVIRONMENT:$env:LAB_ENVIRONMENT" `
-                                    --metadata "Environment:$env:LAB_ENVIRONMENT" @skip
-                            '''
-                        }
-                        if (health.unhealthy && fileExists("results/${suite}/output.xml")) {
-                            int skipped = powershell(returnStdout: true, script: '''
-                                @(Select-String -Path "results\\$env:LAB_SUITE\\output.xml" `
-                                    -Pattern "<status status=.SKIP.[^>]*>Test skipped using '").Count
-                            ''').trim() as Integer
-                            if (skipped > 0) {
-                                unstable "${skipped} ${suite} tests skipped: ${health.note}"
-                            }
-                        }
+            withEnv(["LAB_SKIP=${health.unhealthy.join(' ')}", "LAB_PARALLEL=${parallelTests}"]) {
+                if (suites.size() == 1) {
+                    // One suite: run.ps1 starts what it needs
+                    testSuite(suites[0], health, false)
+                } else {
+                    // Several: start everything once, then the suites at the same time
+                    stage('Start services') {
+                        powershell '''
+                            $skip = @()
+                            foreach ($s in ($env:LAB_SKIP -split ' ' | Where-Object { $_ })) { $skip += @('--skip', $s) }
+                            .\\run.ps1 services @skip
+                        '''
+                    }
+                    // A closure per suite: loop variables must be copied first, or every branch sees the last one
+                    Map branches = [:]
+                    for (String suite : suites) {
+                        String name = suite
+                        branches[name] = { testSuite(name, health, true) }
+                    }
+                    stage('Tests') {
+                        parallel branches
                     }
                 }
             }
@@ -108,6 +116,7 @@ def run(Map cfg) {
                 }
             }
 
+            String results = ''
             stage('Robot report') {
                 if (!ran) {
                     error "No Robot results: no suite ran (see the Test stage logs)"
@@ -115,6 +124,14 @@ def run(Map cfg) {
                 if (suites.size() > 1) {
                     powershell '.\\run.ps1 combine'
                 }
+                // Per suite "gRPC service 15/15, Kafka pipeline 14/15, ...", for the build description: the suites
+                // are s1-s1, s1-s2, ... in merged results, s1 in a single suite's
+                String suiteIds = suites.size() > 1 ? '^s1-s[0-9]+$' : '^s1$'
+                results = powershell(returnStdout: true, script: """
+                    \$x = [xml](Get-Content '${report}\\output.xml' -Raw -Encoding UTF8)
+                    \$stats = @(\$x.robot.statistics.suite.stat | Where-Object { \$_.id -match '${suiteIds}' })
+                    (\$stats | ForEach-Object { "\$(\$_.name) \$(\$_.pass)/\$([int]\$_.pass + [int]\$_.fail + [int]\$_.skip)" }) -join ', '
+                """).trim()
                 robot outputPath: report, passThreshold: 100.0, unstableThreshold: 0.0,
                       outputFileName: 'output.xml', logFileName: 'log.html', reportFileName: 'report.html'
             }
@@ -123,12 +140,10 @@ def run(Map cfg) {
                 if (params.PUBLISH_TO_XRAY == false) {
                     echo 'PUBLISH_TO_XRAY is off: nothing published'
                 } else {
-                    List published = []
-                    for (String suite : ran) {
-                        published.add("${suite} ${publish(suite)}")
-                    }
-                    currentBuild.description = "Xray, plan '${env.TEST_PLAN}', environment ${env.LAB_ENVIRONMENT}: " +
-                        published.join(', ')
+                    // One upload: one suite's results, or all of them merged (run.ps1 combine, results/all)
+                    String published = publish(suites.size() == 1 ? suites[0] : 'all')
+                    currentBuild.description = "${results}. Xray ${published}, plan '${env.TEST_PLAN}', " +
+                        "environment ${env.LAB_ENVIRONMENT}"
                 }
                 if (missing) {
                     error "No results from ${missing.join(', ')}: the suite did not run (see its Test stage log)"
@@ -136,6 +151,8 @@ def run(Map cfg) {
             }
         } finally {
             stage('Cleanup') {
+                // The gRPC server "services" started in the background, if any
+                powershell '.\\run.ps1 services-stop'
                 if (!usesDocker) {
                     echo 'No Docker containers to stop for this job'
                 } else if (params.STOP_DOCKER != false) {
@@ -148,7 +165,36 @@ def run(Map cfg) {
     }
 }
 
-// Publishes one suite's results as a new Test Execution. Returns e.g. "SCRUM-41" or "SCRUM-41 (3 untagged)".
+// Runs one suite in its own stage. noStart: the services were started once by "Start services" (several suites
+// at the same time). LAB_SKIP and LAB_PARALLEL come from the caller's environment.
+def testSuite(String suite, Map health, boolean noStart) {
+    stage("Test: ${suite}") {
+        withEnv(["LAB_SUITE=${suite}", "LAB_NO_START=${noStart ? '--no-start' : ''}"]) {
+            // Failed tests make the build UNSTABLE and the pipeline carries on, so they still reach Xray
+            catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
+                powershell '''
+                    # --skip <service>: Robot skips the tests tagged with it (see the suites' [Tags])
+                    $more = @('--parallel', $env:LAB_PARALLEL)
+                    if ($env:LAB_NO_START) { $more += $env:LAB_NO_START }
+                    foreach ($s in ($env:LAB_SKIP -split ' ' | Where-Object { $_ })) { $more += @('--skip', $s) }
+                    .\\run.ps1 test $env:LAB_SUITE --variable "LAB_ENVIRONMENT:$env:LAB_ENVIRONMENT" `
+                        --metadata "Environment:$env:LAB_ENVIRONMENT" @more
+                '''
+            }
+            if (health.unhealthy && fileExists("results/${suite}/output.xml")) {
+                int skipped = powershell(returnStdout: true, script: '''
+                    @(Select-String -Path "results\\$env:LAB_SUITE\\output.xml" `
+                        -Pattern "<status status=.SKIP.[^>]*>Test skipped using '").Count
+                ''').trim() as Integer
+                if (skipped > 0) {
+                    unstable "${skipped} ${suite} tests skipped: ${health.note}"
+                }
+            }
+        }
+    }
+}
+
+// Publishes one suite's results, or all suites' merged results ('all'), as a new Test Execution. Returns e.g. "SCRUM-41" or "SCRUM-41 (3 untagged)".
 def publish(String suite) {
     String outcome = ''
     withEnv(["LAB_SUITE=${suite}"]) {

@@ -77,6 +77,15 @@ and the employee's fields. The Java consumer (kafka-pipeline/consumer-java) inde
 Publishing never makes a gRPC call fail: if Kafka is not set or cannot be reached, the service works exactly
 as without it and logs a warning.
 
+The server handles requests on several threads: all reads and changes of the employees go through one lock,
+and listing and streaming work on a copy, so parallel requests can never get the same id or break a stream.
+
+## Running tests in parallel
+
+Tests are independent of each other, so `.\run.ps1 test grpc --parallel 4` runs them in 4 processes with
+Pabot. In Jenkins the `PARALLEL_TESTS` parameter sets the number (default 1). On this small suite it is not
+much faster: each process has to start Robot and connect first.
+
 ## Test cases
 
 | Test | Tags | What it checks |

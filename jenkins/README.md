@@ -12,16 +12,23 @@ to Xray (Jira project `SCRUM`):
 | `lab-all` | `jenkins/Jenkinsfile.all` | grpc, kafka, es, e2e | all four | yes |
 | `lab-healthcheck` | `jenkins/Jenkinsfile.healthcheck` | the `healthcheck` tests of grpc, es, kafka | none (not published) | yes |
 
-Every build: **Setup → Build: consumer (kafka and e2e jobs) → Health status → Test: \<suite\> (one stage per
-suite) → Robot report → Publish to Xray → Cleanup** (`jenkins/lab-pipeline.groovy`, shared by all the jobs). See [Health check](#health-check) for how
+Every build: **Setup → Build: consumer (kafka and e2e jobs) → Health status → Test: \<suite\> → Robot report →
+Publish to Xray → Cleanup** (`jenkins/lab-pipeline.groovy`, shared by all the jobs). `lab-all` adds **Start
+services** before the tests, and runs its four Test stages side by side inside **Tests**. See [Health check](#health-check) for how
 unhealthy services skip tests. *Build: consumer* runs the Java consumer's JUnit tests with Maven (on the
 agent's PATH) and shows them under *Test Result*; the Kafka suite then builds its Docker image.
 
-`lab-all` runs the suites one after the other: failed tests make the build UNSTABLE and the next suite still
-runs; Docker starts with the first suite that needs it and stops once at the end. Jenkins shows one Robot
-report for all suites (merged with `.\run.ps1 combine`), while Xray gets **one Test Execution per suite**, each
-in its suite's Test Set, exactly as the single-suite jobs produce. A suite that produced no results at all
-fails the build after the others are published. The build description lists each suite's Test Execution.
+`lab-all` starts everything once (*Start services*: Docker, and one gRPC server in the background), then runs
+the four suites **at the same time**, as parallel stages *Test: grpc*, *Test: kafka*, *Test: es* and *Test: e2e*,
+so the stage view still shows which suite failed. Failed tests turn that suite's stage and the build UNSTABLE;
+the other suites carry on. The results are merged (`.\run.ps1 combine`) into one Robot report and published in
+**one upload** as **one Test Execution** with all the tests, each still in its own suite's Test Set. A suite that
+produced no results at all fails the build after the rest is published. The build description shows each
+suite's result (e.g. `gRPC service 15/15, Kafka pipeline 15/15, ...`) and the Test Execution.
+
+Within a suite, `PARALLEL_TESTS` sets how many tests run at the same time (Pabot; see [Parameters](#parameters)).
+The tests are written to be independent of each other; the end-to-end tests are the exception (E2E002 and E2E003
+work on the employee E2E001 creates), so they always run in order.
 
 In Xray, each build:
 - creates or updates the suite's tests as automated tests of type **Robot** (unstructured): the definition is
@@ -30,11 +37,11 @@ In Xray, each build:
 - creates a **Test Execution** inside the **Test Plan** named by the `TEST_PLAN` parameter (default
   `Regression`: reused if it exists, created if not), with the `LAB_ENVIRONMENT` as its Test Environment
 - gives each test run its status, a comment listing every keyword with PASS/FAIL (and the failure message), and
-  a Robot **log.html of just that test** as evidence
+  a Robot **log.html of just that test** as evidence, all in the one results upload
 - attaches the run's full **report.html, log.html and output.xml** to the Test Execution
 
 Failed tests make the build **UNSTABLE** and are still published. Only Jenkins publishes: on a developer
-machine `xray_publisher publish` refuses to upload; use `.\run.ps1 xray-preview <suite>` to see what would be sent.
+machine `xray_publisher publish` refuses to upload; use `.\run.ps1 xray-preview <suite>` (or `all`, after `.\run.ps1 combine`) to see what would be sent.
 
 ## One-time setup
 
@@ -135,12 +142,18 @@ The parameters are configured here in Jenkins, not in the pipeline script: `lab-
 | `TEST_PLAN` | String | `Regression` | Test Plan name: reused if one with this exact name exists, created if not. Use one per release or sprint, e.g. `Regression - Sprint 1` |
 | `PUBLISH_TO_XRAY` | Boolean | ticked | Untick to run the tests without publishing |
 | `STOP_DOCKER` | Boolean | ticked | Untick to keep the containers running between builds (faster) |
+| `PARALLEL_TESTS` | Choice: `1`, `2`, `4`, `8` | `1` | How many tests of a suite run at the same time (Pabot). In `lab-all` each of the four suites gets this many, so `4` means up to 16 Robot processes. The end-to-end tests always run in order |
 
 Only `LAB_ENVIRONMENT` must be defined: the build stops at once if it is missing. The others fall back to the
 defaults above. A Choice parameter lists the default first; put the job's usual environment first. Use a
 String parameter instead if you need free text.
 
-The build's name shows the environment (e.g. `#3 squad`), and its description the Xray Test Execution.
+The build's name shows the environment (e.g. `#3 squad`), and its description each suite's result and the Xray
+Test Execution.
+
+On these suites parallel running saves little: the tests are short, and each Pabot process has to start Robot
+and connect first. It pays off as suites grow or wait longer. Publishing is where builds used to spend most of
+their time (one evidence call per test): it is now one upload per build.
 
 ## Health check
 Every Robot test is tagged, in its own `[Tags]`, with the services it uses, and each service has one test

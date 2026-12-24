@@ -9,6 +9,7 @@ import logging
 import sys
 import os
 from datetime import datetime, timezone
+import threading
 import time
 
 # Add generated directory to path
@@ -75,17 +76,27 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
             }
         }
         self.next_id = 6
+        # gRPC serves requests on several threads at once: every read and change of the employees (and next_id)
+        # happens under this lock. Readers take a copy, so a stream never iterates while another request changes
+        # the dict, and two creates never get the same id. Kafka publishing happens outside the lock.
+        self._lock = threading.Lock()
+
+    def _snapshot(self):
+        """A copy of all employees, safe to use while other requests change them."""
+        with self._lock:
+            return [dict(emp) for emp in self.employees.values()]
     
     def GetEmployee(self, request, context):
         """Get a single employee by ID"""
         print(f"GetEmployee called with ID: {request.id}")
         
-        if request.id not in self.employees:
+        with self._lock:
+            emp = dict(self.employees[request.id]) if request.id in self.employees else None
+        if emp is None:
             context.set_code(grpc.StatusCode.NOT_FOUND)
             context.set_details(f'Employee with ID {request.id} not found')
             return employee_pb2.EmployeeResponse()
         
-        emp = self.employees[request.id]
         return employee_pb2.EmployeeResponse(**emp)
     
     def GetAllEmployees(self, request, context):
@@ -94,7 +105,7 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
         
         employees_list = [
             employee_pb2.EmployeeResponse(**emp)
-            for emp in self.employees.values()
+            for emp in self._snapshot()
         ]
         
         return employee_pb2.EmployeeListResponse(
@@ -106,20 +117,21 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
         """Create a new employee"""
         print(f"CreateEmployee called: {request.name}")
         
-        employee_id = self.next_id
-        self.next_id += 1
+        with self._lock:
+            employee_id = self.next_id
+            self.next_id += 1
+            new_employee = {
+                'id': employee_id,
+                'name': request.name,
+                'email': request.email,
+                'department': request.department,
+                'age': request.age,
+                'salary': request.salary,
+                'created_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            }
+            self.employees[employee_id] = new_employee
+            new_employee = dict(new_employee)
         
-        new_employee = {
-            'id': employee_id,
-            'name': request.name,
-            'email': request.email,
-            'department': request.department,
-            'age': request.age,
-            'salary': request.salary,
-            'created_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-        }
-        
-        self.employees[employee_id] = new_employee
         self.publisher.publish('employee_created', new_employee)
         
         return employee_pb2.EmployeeResponse(**new_employee)
@@ -128,34 +140,38 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
         """Update an existing employee"""
         print(f"UpdateEmployee called with ID: {request.id}")
         
-        if request.id not in self.employees:
+        with self._lock:
+            if request.id in self.employees:
+                self.employees[request.id].update({
+                    'name': request.name,
+                    'email': request.email,
+                    'department': request.department,
+                    'age': request.age,
+                    'salary': request.salary
+                })
+                updated = dict(self.employees[request.id])
+            else:
+                updated = None
+        if updated is None:
             context.set_code(grpc.StatusCode.NOT_FOUND)
             context.set_details(f'Employee with ID {request.id} not found')
             return employee_pb2.EmployeeResponse()
         
-        # Update employee
-        self.employees[request.id].update({
-            'name': request.name,
-            'email': request.email,
-            'department': request.department,
-            'age': request.age,
-            'salary': request.salary
-        })
-        self.publisher.publish('employee_updated', self.employees[request.id])
-        
-        return employee_pb2.EmployeeResponse(**self.employees[request.id])
+        self.publisher.publish('employee_updated', updated)
+        return employee_pb2.EmployeeResponse(**updated)
     
     def DeleteEmployee(self, request, context):
         """Delete an employee"""
         print(f"DeleteEmployee called with ID: {request.id}")
         
-        if request.id not in self.employees:
+        with self._lock:
+            deleted = self.employees.pop(request.id, None)
+        if deleted is None:
             return employee_pb2.DeleteResponse(
                 success=False,
                 message=f'Employee with ID {request.id} not found'
             )
         
-        deleted = self.employees.pop(request.id)
         self.publisher.publish('employee_deleted', deleted)
         
         return employee_pb2.DeleteResponse(
@@ -169,7 +185,7 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
         
         matching_employees = [
             employee_pb2.EmployeeResponse(**emp)
-            for emp in self.employees.values()
+            for emp in self._snapshot()
             if emp['department'] == request.department
         ]
         
@@ -182,7 +198,8 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
         """Stream all employees (server streaming)"""
         print("StreamEmployees called")
         
-        for emp in self.employees.values():
+        # From a copy: employees created or deleted during the stream do not break it
+        for emp in self._snapshot():
             yield employee_pb2.EmployeeResponse(**emp)
             time.sleep(0.1)  # Simulate streaming delay
 

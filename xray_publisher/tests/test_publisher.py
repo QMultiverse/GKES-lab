@@ -178,13 +178,6 @@ class FakeXray:
         self.imported = payload
         return {"id": "999", "key": "SCRUM-999", "self": "https://example.atlassian.net/rest/api/2/issue/999"}
 
-    def find_test_runs(self, exec_issue_id):
-        ids = [t["issueId"] for t in self.existing] + self.created
-        return {i: f"run-{i}" for i in ids}
-
-    def add_evidence(self, run_id, filename, mime_type, data):
-        self.calls.append(("add_evidence", run_id, filename, mime_type, base64.b64decode(data)))
-
     def names(self):
         return [c[0] for c in self.calls]
 
@@ -235,17 +228,31 @@ class PublisherTests(RobotFixture):
         self.assertIn("-> numbers differ", comment)
         self.assertIn("NOT RUN Log    never reached", comment)
 
-    def test_each_run_gets_a_log_of_just_its_test(self):
+    def test_each_run_carries_a_log_of_just_its_test_in_the_one_import(self):
         xray = FakeXray(existing=[self.tagged_test_in_xray()])
         self.publish(xray)
-        evidence = [c for c in xray.calls if c[0] == "add_evidence"]
-        self.assertEqual(len(evidence), 3)
-        tagged = next(c for c in evidence if c[1] == "run-42")
-        self.assertEqual(tagged[2], "SCRUM-42-robot-log.html")
-        self.assertEqual(tagged[3], "text/html")
-        html = tagged[4].decode("utf-8")
+        self.assertEqual(xray.names().count("import_execution"), 1)
+        runs = xray.imported["tests"]
+        self.assertTrue(all(len(run["evidence"]) == 1 for run in runs))
+        evidence = runs[2]["evidence"][0]  # the tagged test
+        self.assertEqual(evidence["filename"], "SCRUM-42-robot-log.html")
+        self.assertEqual(evidence["contentType"], "text/html")
+        html = base64.b64decode(evidence["data"]).decode("utf-8")
         self.assertIn("Tagged Test", html)
         self.assertNotIn("Failing Test", html)
+
+    def test_a_run_of_several_suites_puts_each_test_in_its_own_test_set(self):
+        xray = FakeXray(existing=[self.tagged_test_in_xray()])
+        sets = {"Passing Test": "Set A", "Failing Test": "Set B", "Tagged Test": "Set A"}
+        result = Publisher(xray, "SCRUM", log=lambda _: None).publish(
+            self.output, lambda t: sets[t.name], "Regression", "s", "d")
+        created = [(c[1], len(c[2])) for c in xray.calls if c[0] == "create_test_set"]
+        self.assertEqual(created, [("Set A", 2), ("Set B", 1)])
+        plan = next(c for c in xray.calls if c[0] == "create_test_plan")
+        self.assertEqual(len(plan[2]), 3)  # the plan has all of them
+        self.assertEqual(xray.names().count("import_execution"), 1)
+        self.assertEqual(len(xray.imported["tests"]), 3)
+        self.assertEqual(result["testSet"].count(","), 1)
 
     def test_reports_are_attached_to_the_test_execution(self):
         (self.dir / "report.html").write_text("report", encoding="utf-8")
@@ -340,30 +347,6 @@ class PublisherTests(RobotFixture):
         skipped_in_test = dataclasses.replace(self.tests[0], status="TODO", message="Skipped by the test itself")
         self.assertFalse(skipped_in_test.skipped_by_option)
 
-    def test_test_runs_created_late_are_waited_for(self):
-        xray = FakeXray(existing=[self.tagged_test_in_xray()])
-        real = xray.find_test_runs
-        asks = []
-
-        def late_runs(exec_id):  # first ask: no runs yet; then all of them
-            asks.append(exec_id)
-            return {} if len(asks) == 1 else real(exec_id)
-        xray.find_test_runs = late_runs
-        log = []
-        with mock.patch("xray_publisher.publisher.time.sleep") as sleep:
-            Publisher(xray, "SCRUM", log=log.append).publish(self.output, "Sample set", "Regression", "s", "d")
-        sleep.assert_called_once_with(2)
-        self.assertTrue(any("asking again in 2 s" in line for line in log))
-        self.assertEqual(xray.names().count("add_evidence"), 3)
-
-    def test_test_runs_that_never_appear_are_an_error(self):
-        xray = FakeXray(existing=[self.tagged_test_in_xray()])
-        xray.find_test_runs = lambda exec_id: {}
-        with mock.patch("xray_publisher.publisher.time.sleep") as sleep:
-            with self.assertRaisesRegex(ValueError, "has not created test runs for .* 30 s after the import"):
-                Publisher(xray, "SCRUM", log=lambda _: None).publish(self.output, "Sample set", "Regression", "s", "d")
-        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 4, 8, 16])
-
     def test_tag_for_a_missing_test_is_an_error(self):
         with self.assertRaisesRegex(ValueError, "SCRUM-42"):
             self.publish(FakeXray())
@@ -453,6 +436,18 @@ class CommandLineTests(RobotFixture):
         self.assertEqual(data["import"]["tests"][2]["testKey"], "SCRUM-42")
 
 
+class SuiteTestSetTests(unittest.TestCase):
+    def test_merged_results_map_each_test_to_its_suites_test_set(self):
+        test = mock.Mock(source="C:/lab/kafka-pipeline/tests/kafka_es_pipeline_tests.robot")
+        self.assertEqual(cli.suite_test_set(test), "Kafka pipeline")
+
+    def test_a_test_from_another_file_is_an_error(self):
+        test = mock.Mock(source="C:/elsewhere/other.robot")
+        test.name = "Other"
+        with self.assertRaisesRegex(ValueError, "not one of the lab's suites"):
+            cli.suite_test_set(test)
+
+
 class PayloadTests(RobotFixture):
     def test_payload_without_plan_or_environment(self):
         payload = build_import_payload("SCRUM", self.tests, ["A-1", "A-2", "A-3"], "s", "d")
@@ -463,6 +458,11 @@ class PayloadTests(RobotFixture):
     def test_dry_run_marks_unknown_keys(self):
         data = dry_run(self.output, "SCRUM", "Set", "Plan", "s", "d")
         self.assertTrue(data["tests"][0]["key"].startswith("<rf-"))
+        self.assertEqual(data["tests"][0]["testSet"], "Set")
+
+    def test_dry_run_of_several_suites_shows_each_tests_set(self):
+        data = dry_run(self.output, "SCRUM", lambda t: f"Set of {t.name}", "Plan", "s", "d")
+        self.assertEqual(data["tests"][1]["testSet"], "Set of Failing Test")
 
 
 class FakeResponse:
@@ -521,7 +521,7 @@ class RetryTests(unittest.TestCase):
     def test_calls_that_create_something_are_never_repeated(self):
         for call in (lambda c: c.import_execution({"tests": []}),
                      lambda c: c.create_test("SCRUM", "t", "d", [], "Robot", "def"),
-                     lambda c: c.add_evidence("run-1", "log.html", "text/html", "")):
+                     lambda c: c.create_test_set("SCRUM", "Set", ["1"])):
             client = self.client([FakeResponse(502), FakeResponse(200, {"data": {}})])
             with self.assertRaisesRegex(XrayError, "not repeated automatically"):
                 call(client)

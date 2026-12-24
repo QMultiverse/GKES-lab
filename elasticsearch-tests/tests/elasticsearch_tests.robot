@@ -4,6 +4,9 @@ Documentation    Elasticsearch Integration Tests
 ...              data ingestion, retrieval, and querying using pandas
 Suite Setup      Setup Elasticsearch Connection
 Suite Teardown   Teardown Elasticsearch Connection
+# Each test works in its own index, so tests can run in parallel (Pabot) without touching each other's data
+Test Setup       Use Own Test Index
+Test Teardown    Cleanup Test Index    ${TEST_INDEX}
 Resource         ../keywords/es.robot
 Library          Collections
 
@@ -61,7 +64,8 @@ TC004: Retrieve All Records And Validate Structure
     [Documentation]    Retrieve all records from index and verify DataFrame structure
     [Tags]    retrieval    validation    SCRUM-45    es
     [Setup]    Run Keywords
-    ...    Cleanup Test Index    ${TEST_INDEX}
+    ...    Use Own Test Index
+    ...    AND    Cleanup Test Index    ${TEST_INDEX}
     ...    AND    Create Test Index With Sample Data    ${TEST_INDEX}
     
     # Retrieve data
@@ -81,7 +85,8 @@ TC005: Query Records By Department
     [Documentation]    Search for employees in Engineering department
     [Tags]    query    search    SCRUM-46    es
     [Setup]    Run Keywords
-    ...    Cleanup Test Index    ${TEST_INDEX}
+    ...    Use Own Test Index
+    ...    AND    Cleanup Test Index    ${TEST_INDEX}
     ...    AND    Ingest CSV Data Into Index    ${CSV_FILE}    ${TEST_INDEX}
     
     # Search for Engineering department
@@ -105,7 +110,8 @@ TC006: Verify Data Integrity After Retrieval
     [Documentation]    Ensure data retrieved matches data ingested
     [Tags]    validation    integrity    SCRUM-47    es
     [Setup]    Run Keywords
-    ...    Cleanup Test Index    ${TEST_INDEX}
+    ...    Use Own Test Index
+    ...    AND    Cleanup Test Index    ${TEST_INDEX}
     ...    AND    Ingest CSV Data Into Index    ${CSV_FILE}    ${TEST_INDEX}
     
     # Retrieve all records
@@ -135,7 +141,8 @@ TC007: Verify DataFrame Column Values
     [Documentation]    Test retrieving specific column values from DataFrame
     [Tags]    dataframe    columns    SCRUM-48    es
     [Setup]    Run Keywords
-    ...    Cleanup Test Index    ${TEST_INDEX}
+    ...    Use Own Test Index
+    ...    AND    Cleanup Test Index    ${TEST_INDEX}
     ...    AND    Create Test Index With Sample Data    ${TEST_INDEX}
     
     # Retrieve data
@@ -230,4 +237,8 @@ TC010: Performance Test - Multiple Ingestions
     Log    Performance test completed: ${total_count} total records
 
 *** Keywords ***
-# Additional custom keywords can be added here if needed
+Use Own Test Index
+    [Documentation]    Sets ${TEST_INDEX} to this test's own index, e.g. test-employee-index-tc004, so tests
+    ...                running in parallel never delete, fill or count each other's data.
+    ${test_id}=    Evaluate    $TEST_NAME.split(':')[0].strip().lower()
+    Set Test Variable    ${TEST_INDEX}    test-employee-index-${test_id}

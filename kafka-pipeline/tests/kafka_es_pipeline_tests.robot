@@ -3,6 +3,8 @@ Documentation    Kafka to Elasticsearch Integration Tests
 ...              End-to-end tests for Kafka -> Logstash -> Elasticsearch pipeline
 Suite Setup      Setup Kafka ES Pipeline
 Suite Teardown   Teardown Kafka ES Pipeline
+# Each test sends and finds only its own messages (test_id), so tests can run in parallel (Pabot)
+Test Setup       Use Own Test Id
 Resource         ../keywords/kafka_es.robot
 Library          Collections
 
@@ -59,9 +61,8 @@ TC004: Verify Message In Elasticsearch
     ...    65000
     ...    ${EMPLOYEE_TOPIC}
     
-    # Wait for this message in Elasticsearch: match by name, because messages from
-    # earlier tests can still be arriving through Logstash
-    ${query}=    Evaluate    {"query": {"match_phrase": {"name": "Jane Smith"}}}
+    # Wait for this test's message in Elasticsearch (its test_id)
+    ${query}=    Own Messages Query
     ${es_messages}=    Wait For Kafka Messages In Elasticsearch
     ...    kafka-messages-${EMPLOYEE_TOPIC}-*    ${1}    60    ${query}
     
@@ -73,9 +74,6 @@ TC004: Verify Message In Elasticsearch
 TC005: Produce Multiple Employee Events
     [Documentation]    Produce multiple employee events and verify in Elasticsearch
     [Tags]    produce    multiple    pipeline    SCRUM-60    kafka    es
-    
-    # Clean up first
-    Cleanup Test Data    ${EMPLOYEE_TOPIC}
     
     # Produce 5 messages
     ${messages}=    Produce Multiple Employee Events    5    ${EMPLOYEE_TOPIC}
@@ -119,9 +117,6 @@ TC007: Search By Department In Elasticsearch
     [Documentation]    Search for employees by department in Elasticsearch
     [Tags]    search    query    SCRUM-62    kafka    es
     
-    # Clean up
-    Cleanup Test Data    ${EMPLOYEE_TOPIC}
-    
     # Produce employees in different departments
     Produce Employee Event    Alice A    30    Engineering    80000    ${EMPLOYEE_TOPIC}
     Produce Employee Event    Alice B    32    Engineering    85000    ${EMPLOYEE_TOPIC}
@@ -144,9 +139,6 @@ TC007: Search By Department In Elasticsearch
 TC008: Verify Salary Category Field
     [Documentation]    Verify Logstash adds salary_category field based on salary
     [Tags]    transformation    filter    SCRUM-63    kafka    es
-    
-    # Clean up
-    Cleanup Test Data    ${EMPLOYEE_TOPIC}
     
     # Produce high salary employee
     Produce Employee Event    High Salary Employee    30    IT    90000    ${EMPLOYEE_TOPIC}
@@ -182,10 +174,10 @@ TC009: Test Multiple Topics
     Create Test Topic    ${ACTIONS_TOPIC}    1
     
     # Produce to different topics
-    ${log_msg}=    Create Dictionary    level=ERROR    message=System error occurred
+    ${log_msg}=    Create Dictionary    level=ERROR    message=System error occurred    test_id=${TEST_ID}
     Produce Message    ${LOGS_TOPIC}    ${log_msg}
     
-    ${action_msg}=    Create Dictionary    user=john    action=login    timestamp=2026-01-19
+    ${action_msg}=    Create Dictionary    user=john    action=login    timestamp=2026-01-19    test_id=${TEST_ID}
     Produce Message    ${ACTIONS_TOPIC}    ${action_msg}
     
     # Verify in different indices
@@ -199,31 +191,27 @@ TC010: Verify Kafka Offset Tracking
     [Documentation]    Verify Kafka offset is tracked in Elasticsearch
     [Tags]    kafka    offset    SCRUM-65    es
     
-    # Clean up
-    Cleanup Test Data    ${EMPLOYEE_TOPIC}
-    
     # Produce messages
     Produce Multiple Employee Events    3    ${EMPLOYEE_TOPIC}
     
     # Get from Elasticsearch
     ${es_messages}=    Wait And Verify Message Count    ${EMPLOYEE_TOPIC}    3    60
     
-    # Verify each has unique offset
-    ${offsets}=    Create List
+    # Verify each has a unique position: offsets are only unique within a partition, so check the
+    # partition and offset together
+    ${positions}=    Create List
     
     FOR    ${msg}    IN    @{es_messages}
+        Dictionary Should Contain Key    ${msg}    kafka_partition
         Dictionary Should Contain Key    ${msg}    kafka_offset
-        ${offset}=    Set Variable    ${msg['kafka_offset']}
-        List Should Not Contain Value    ${offsets}    ${offset}
-        Append To List    ${offsets}    ${offset}
+        ${position}=    Set Variable    ${msg['kafka_partition']}:${msg['kafka_offset']}
+        List Should Not Contain Value    ${positions}    ${position}
+        Append To List    ${positions}    ${position}
     END
 
 TC011: High Volume Message Test
     [Documentation]    Test pipeline with high volume of messages
     [Tags]    performance    volume    SCRUM-66    kafka    es
-    
-    # Clean up
-    Cleanup Test Data    ${EMPLOYEE_TOPIC}
     
     # Produce 50 messages
     ${messages}=    Produce Multiple Employee Events    50    ${EMPLOYEE_TOPIC}
@@ -268,9 +256,6 @@ TC013: Verify Timestamp Fields
 TC014: End-to-End Pipeline Verification
     [Documentation]    Complete end-to-end pipeline test
     [Tags]    e2e    integration    SCRUM-69    kafka    es
-    
-    # Clean up
-    Cleanup Test Data    ${EMPLOYEE_TOPIC}
     
     # Step 1: Create topic
     Log    Step 1: Creating topic

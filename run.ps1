@@ -11,11 +11,16 @@
   grpc-server [-Kafka]       run the gRPC server in this window (-Kafka: publish events to Kafka)
   test <suite> [robot args]  run one suite: grpc | es | kafka | e2e | all
                              e.g. .\run.ps1 test grpc --include smoke
+                             --parallel N: the suite's tests in N processes (Pabot); e2e always in order.
+                             test all --parallel N: the four suites at the same time, N processes each.
+                             --no-start: use the services already started by "services"
                              Docker groups the suite needs are started for you.
+  services [--skip <svc>]    start everything the suites need once (Docker, gRPC server in the background)
+  services-stop              stop the background gRPC server started by "services"
   combine                    merge the suites' last results into results\all (report.html, log.html)
   health                     run the healthcheck tests of grpc, es and kafka; writes results\healthcheck.json
                              (lab-healthcheck job; $env:SIMULATE_UNHEALTHY = "grpc" etc. fakes an outage)
-  xray-preview <suite>       show what Jenkins would publish to Xray for a suite's last results
+  xray-preview <suite|all>   show what Jenkins would publish to Xray for a suite's (or all) last results
                              (written to results\<suite>\xray-preview.json; nothing is uploaded)
   xray-tags <suite>          add the tests' Xray keys (e.g. SCRUM-20) as tags in the suite's .robot file
                              (reads Xray only; review with git diff, then commit)
@@ -30,12 +35,25 @@ param(
     [Parameter(ValueFromRemainingArguments = $true)] [string[]] $RobotArgs = @()
 )
 
+# "--parallel N" is for run.ps1 (Pabot), not for Robot: take it out of the Robot arguments
+$Parallel = 1
+$i = [array]::IndexOf([string[]]$RobotArgs, "--parallel")
+if ($i -ge 0) {
+    if ($i + 1 -ge $RobotArgs.Count -or $RobotArgs[$i + 1] -notmatch '^\d+$') { throw "--parallel needs a number, e.g. --parallel 4" }
+    $Parallel = [int]$RobotArgs[$i + 1]
+    $RobotArgs = @($RobotArgs | Select-Object -First $i) + @($RobotArgs | Select-Object -Skip ($i + 2))
+}
+# "--no-start" too: the services were started once by ".\run.ps1 services" (Jenkins' parallel test stages)
+$NoStart = $RobotArgs -contains "--no-start"
+$RobotArgs = @($RobotArgs | Where-Object { $_ -ne "--no-start" })
+
 $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
 Set-Location $Root
 $Py = Join-Path $Root ".venv\Scripts\python.exe"
 $Results = Join-Path $Root "results"
 $GrpcPort = 50051
+$GrpcPidFile = Join-Path $Results "grpc-server.pid"
 $env:PYTHONUTF8 = "1"
 
 function Write-Step([string] $Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
@@ -98,6 +116,56 @@ function Start-GrpcServer([bool] $WithKafka) {
     return $proc
 }
 
+# The gRPC server for parallel runs: started once, left running in the background until "services-stop".
+# Started through WMI rather than as a child of this script, so it holds none of this script's output pipes (a
+# caller reading them would wait for the server to end) and is outside the Jenkins step's process tree (Jenkins
+# stops the processes a step started when the step ends). It does not inherit this script's environment, so cmd
+# sets what the server needs.
+function Start-BackgroundGrpcServer([bool] $WithKafka) {
+    Stop-BackgroundGrpcServer
+    if (Test-Port $GrpcPort) { throw "Port $GrpcPort is already in use: stop the gRPC server running there first." }
+    Update-GrpcCode
+    New-Item -ItemType Directory -Force $Results | Out-Null
+    $kafkaServers = if ($WithKafka) { "localhost:9092" } else { "" }
+    $line = "cmd.exe /c `"set PYTHONUTF8=1&& set GRPC_PORT=$GrpcPort&& set KAFKA_BOOTSTRAP_SERVERS=$kafkaServers&& " +
+            "`"$Py`" grpc-service\server\employee_server.py > results\grpc-server.out.log 2> results\grpc-server.log`""
+    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create `
+        -Arguments @{ CommandLine = $line; CurrentDirectory = $Root }
+    if ($created.ReturnValue -ne 0) { throw "Could not start the gRPC server (WMI error $($created.ReturnValue))" }
+    Set-Content -Path $GrpcPidFile -Value $created.ProcessId -Encoding ascii
+    for ($i = 0; $i -lt 40 -and -not (Test-Port $GrpcPort); $i++) { Start-Sleep -Milliseconds 250 }
+    if (-not (Test-Port $GrpcPort)) {
+        Stop-BackgroundGrpcServer
+        throw "gRPC server did not start: see results\grpc-server.log"
+    }
+    Write-Step "gRPC server started in the background on port $GrpcPort (process $($created.ProcessId), Kafka: $WithKafka)"
+}
+
+function Stop-BackgroundGrpcServer {
+    if (-not (Test-Path $GrpcPidFile)) { return }
+    $id = [int](Get-Content $GrpcPidFile -Raw)
+    # Only our server: the saved process must still be the cmd running employee_server.py (ids get reused)
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq "cmd.exe" -and $_.CommandLine -like "*employee_server.py*" }
+    if ($proc) {
+        taskkill /PID $id /T /F | Out-Null  # cmd and the Python server under it
+        Write-Step "gRPC server stopped (process $id)"
+    }
+    Remove-Item $GrpcPidFile -Force
+}
+
+function Start-Services {
+    # Everything the suites need, once, leaving out services whose tests are skipped (--skip, health check)
+    $skipped = Get-SkippedServices
+    $kafka = "kafka" -notin $skipped
+    $es = "es" -notin $skipped
+    if ($kafka -and $es) { Start-Stack "kafka" }   # Kafka, Elasticsearch and the Java consumer
+    elseif ($kafka) { Start-KafkaOnly }
+    elseif ($es) { Start-Stack "es" }
+    # One server for the gRPC and end-to-end tests, publishing to Kafka (the end-to-end tests follow its events)
+    if ("grpc" -notin $skipped) { Start-BackgroundGrpcServer $kafka }
+}
+
 function Stop-GrpcServer($Proc) {
     if ($Proc -and -not $Proc.HasExited) {
         Stop-Process -Id $Proc.Id -Force | Out-Null
@@ -130,19 +198,47 @@ function Assert-Suite([string] $Suite) {
 }
 
 function Invoke-Robot([string] $Name, [string] $OutDir, [string] $Tests) {
-    Write-Step "Running $Name tests"
-    & $Py -m robot --name $Name --outputdir (Join-Path $Results $OutDir) @RobotArgs $Tests | Out-Host
+    $outputDir = Join-Path $Results $OutDir
+    if ($Parallel -gt 1) {
+        # Pabot: the suite's tests split over N processes, results merged into the usual output.xml, log and
+        # report. No PabotLib server: the tests share no locks, and two Pabot runs at once must not clash on its port.
+        # Run from the suite's results folder: Pabot keeps a .pabotsuitenames file in the current folder, which
+        # suites running at the same time must not share.
+        Write-Step "Running $Name tests in $Parallel parallel processes (Pabot)"
+        New-Item -ItemType Directory -Force $outputDir | Out-Null
+        Remove-Item -Recurse -Force (Join-Path $outputDir "pabot_results") -ErrorAction SilentlyContinue
+        Push-Location $outputDir
+        try {
+            & $Py -m pabot.pabot --testlevelsplit --processes $Parallel --no-pabotlib `
+                --name $Name --outputdir $outputDir @RobotArgs (Join-Path $Root $Tests) | Out-Host
+        } finally { Pop-Location }
+    } else {
+        Write-Step "Running $Name tests"
+        & $Py -m robot --name $Name --outputdir $outputDir @RobotArgs $Tests | Out-Host
+    }
     return $LASTEXITCODE
 }
 
 function Invoke-Suite([string] $Suite) {
     if (-not $Suites.Contains($Suite)) { throw "Unknown suite '$Suite': use grpc, es, kafka, e2e or all." }
     $s = $Suites[$Suite]
+    if ($Suite -eq "e2e" -and $Parallel -gt 1) {
+        # E2E002 and E2E003 work on the employee E2E001 creates (a suite variable): one process, in order
+        Write-Step "End-to-end tests depend on each other: they run in order, not in parallel"
+        $script:Parallel = 1
+    }
     $skipped = @($s.Services | Where-Object { $_ -in (Get-SkippedServices) })
     if ($skipped) {
         # Every test of the suite is tagged with one of these services, so Robot skips them all (and their suite
         # setup): nothing to start
         Write-Step "Skipping the $($s.Name) tests: $($skipped -join ', ') skipped, so no services are started"
+        return Invoke-Robot $s.Name $Suite $s.Tests
+    }
+    if ($NoStart) {
+        # Started once by "services" for all suites: just check the gRPC server is there for the suites using it
+        if ("grpc" -in $s.Services -and -not (Test-Port $GrpcPort)) {
+            throw "No gRPC server on port $($GrpcPort): run .\run.ps1 services first (or leave out --no-start)."
+        }
         return Invoke-Robot $s.Name $Suite $s.Tests
     }
     switch ($Suite) {
@@ -238,7 +334,7 @@ function Invoke-HealthCheck {
 # pipeline would send (written to results\<suite>\xray-preview.json), and add the tests' Xray keys as tags.
 
 function Show-XrayPreview([string] $Suite) {
-    Assert-Suite $Suite
+    if ($Suite -ne "all") { Assert-Suite $Suite }  # all: the merged results (results\all), one Test Execution
     $project = if ($env:XRAY_PROJECT_KEY) { $env:XRAY_PROJECT_KEY } else { "SCRUM" }
     & $Py -m xray_publisher publish --suite $Suite --project $project --plan "(preview)" `
         --dry-run (Join-Path $Results "$Suite\xray-preview.json") | Out-Host
@@ -282,7 +378,7 @@ switch ($Command) {
         Write-Step "Setup complete. Try: .\run.ps1 test grpc"
     }
     "up" { if (-not $Target) { throw "Say which group: es, kafka or all." }; Start-Stack $Target }
-    "down" { docker compose --profile all down }
+    "down" { Stop-BackgroundGrpcServer; docker compose --profile all down }
     "clean" { docker compose --profile all down -v }
     "status" {
         docker compose --profile all ps
@@ -301,7 +397,33 @@ switch ($Command) {
     "test" {
         Assert-Venv
         if (-not $Target) { throw "Say which suite: grpc, es, kafka, e2e or all." }
-        if ($Target -eq "all") {
+        if ($Target -eq "all" -and $Parallel -gt 1) {
+            # The four suites at the same time, each in its own PowerShell with N Pabot processes, against
+            # services started once (as the Jenkins pipelines do with parallel stages)
+            Start-Services
+            $failed = @()
+            try {
+                $quoted = @($RobotArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join " "
+                $runs = [ordered]@{}
+                foreach ($s in $Suites.Keys) {
+                    $runArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" test $s --no-start --parallel $Parallel $quoted"
+                    $runs[$s] = Start-Process powershell -ArgumentList $runArgs -PassThru -NoNewWindow `
+                        -RedirectStandardOutput (Join-Path $Results "$s.console.log") `
+                        -RedirectStandardError (Join-Path $Results "$s.console.err.log")
+                    $null = $runs[$s].Handle  # keeps the exit code readable after the process ends
+                }
+                Write-Step "Running $($Suites.Count) suites at the same time: output in results\<suite>.console.log"
+                foreach ($s in $runs.Keys) {
+                    $runs[$s].WaitForExit()
+                    $rc = $runs[$s].ExitCode
+                    Write-Host ("{0,-6} {1}" -f $s, $(if ($rc -eq 0) { "passed" } else { "FAILED (exit $rc)" }))
+                    if ($rc -ne 0) { $failed += $s }
+                }
+            } finally { Stop-BackgroundGrpcServer }
+            Merge-Results
+            if ($failed.Count -gt 0) { Write-Host "Failed suites: $($failed -join ', ')" -ForegroundColor Red; exit 1 }
+            Write-Host "All suites passed. Report: results\all\report.html" -ForegroundColor Green
+        } elseif ($Target -eq "all") {
             $failed = @()
             foreach ($s in $Suites.Keys) {
                 $rc = Invoke-Suite $s
@@ -316,11 +438,18 @@ switch ($Command) {
             exit $rc
         }
     }
+    "services" {
+        Assert-Venv
+        # "services --skip es": the Target position takes the first word after the command
+        if ($Target) { $script:RobotArgs = @($Target) + $RobotArgs }
+        Start-Services
+    }
+    "services-stop" { Stop-BackgroundGrpcServer }
     "xray-preview" { Assert-Venv; Show-XrayPreview $Target }
     # exit 0: rebot leaves the number of failed tests as the exit code, which Jenkins would take as a failed step
     "combine" { Assert-Venv; Merge-Results; Write-Host "Report: results\all\report.html"; exit 0 }
     "health" { Assert-Venv; exit (Invoke-HealthCheck) }
     "xray-tags" { Assert-Venv; Add-XrayTags $Target }
     "xray-create" { Assert-Venv; New-XrayTests $Target }
-    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 25) | Select-Object -Skip 1 -First 23 }
+    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 30) | Select-Object -Skip 1 -First 28 }
 }

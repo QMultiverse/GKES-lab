@@ -92,6 +92,14 @@ Unit tests: `mvn -f kafka-pipeline\consumer-java\pom.xml test` (JUnit 5; Jenkins
 To add a topic: add it to `KAFKA_TOPICS` of `kafka-consumer` in `docker-compose.yml` (and to `kafka-init` if it
 needs a set number of partitions), and any field rules to `EventTransformer`.
 
+## Independent tests
+
+Every test gets its own id (`${TEST_ID}`, e.g. `tc007-3f9a1c2e`, from the Test Setup `Use Own Test Id`), sends it
+in each message as `test_id`, and searches only for its own messages. No test deletes indices or counts other
+tests' data, so the tests can run in any order or in parallel: `.\run.ps1 test kafka --parallel 4` runs them in 4 processes with
+Pabot. In Jenkins the `PARALLEL_TESTS` parameter sets the number (default 1). On this small suite it is not
+much faster: each process has to start Robot and connect first.
+
 ## Test cases
 
 | Test | Tags | What it checks |

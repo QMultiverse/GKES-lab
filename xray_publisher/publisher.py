@@ -5,18 +5,16 @@ Publishes one Robot Framework run to Xray:
    (rf-<suite file>-<test name>-<hash>); create it if there is none
 2. keep each Test an automated test of type Robot (unstructured), with the Robot test as its definition
    (updated only when the test changed); tests of another type, such as Manual, are converted
-3. make sure the Tests are in the suite's Test Set (found by exact name, created if missing)
+3. make sure the Tests are in their suite's Test Set (found by exact name, created if missing); a run of
+   several suites (run.ps1 combine) puts each test in its own suite's Test Set
 4. make sure the Test Plan exists (found by exact name, created if missing) and contains the Tests
-5. import the results as a new Test Execution inside that Test Plan: each run's comment lists the
-   keywords with their status
-6. attach a log.html of just that test to each run (evidence), and the run's full report.html, log.html
-   and output.xml to the Test Execution
+5. import the results as a new Test Execution inside that Test Plan, in one upload: each run's comment lists
+   the keywords with their status, and its evidence is a log.html of just that test
+6. attach the run's full report.html, log.html and output.xml to the Test Execution
 """
 
 import base64
 import re
-import tempfile
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -26,8 +24,6 @@ from .robot_results import read_output
 CHUNK = 50  # issues per JQL "in (...)" clause
 TEST_TYPE = "Robot"  # an unstructured test type in the Xray project
 REPORT_FILES = ("report.html", "log.html", "output.xml")
-# Xray creates a new Test Execution's test runs shortly after the import: seconds to wait before asking again
-RUN_WAITS = (2, 4, 8, 16)
 
 
 def run_comment(test):
@@ -40,8 +36,10 @@ def run_comment(test):
     return "\n".join(lines)
 
 
-def build_import_payload(project_key, tests, keys, summary, description, plan_key=None, environment=None):
-    """Xray JSON results for the run. keys: one Test key per Robot test, in the same order."""
+def build_import_payload(project_key, tests, keys, summary, description, plan_key=None, environment=None,
+                         evidence=None):
+    """Xray JSON results for the run. keys: one Test key per Robot test, in the same order. evidence: optional,
+    per test the files to attach to its run, as Xray wants them ({data: base64, filename, contentType})."""
     starts = [t.start for t in tests if t.start]
     ends = [t.end for t in tests if t.end]
     info = {"project": project_key, "summary": summary[:255], "description": description}
@@ -53,7 +51,7 @@ def build_import_payload(project_key, tests, keys, summary, description, plan_ke
         info["testPlanKey"] = plan_key
     if environment:
         info["testEnvironments"] = [environment]
-    return {
+    payload = {
         "info": info,
         "tests": [
             {
@@ -66,6 +64,10 @@ def build_import_payload(project_key, tests, keys, summary, description, plan_ke
             for test, key in zip(tests, keys)
         ],
     }
+    if evidence:
+        for run, files in zip(payload["tests"], evidence):
+            run["evidence"] = files
+    return payload
 
 
 def test_description(test):
@@ -88,6 +90,21 @@ def test_labels(test, project_key):
     return labels
 
 
+def group_by_test_set(tests, issue_ids, test_set):
+    """{Test Set name: issue ids of its tests}, in run order. test_set: a name, or a function of the test."""
+    groups = {}
+    for test, issue_id in zip(tests, issue_ids):
+        groups.setdefault(test_set(test) if callable(test_set) else test_set, []).append(issue_id)
+    return groups
+
+
+def test_log(output_xml, test, key):
+    """The evidence for one test run: a log.html of just that test, as the results import wants it."""
+    html = single_test_log(output_xml, test.robot_id)
+    return {"data": base64.b64encode(html.encode("utf-8")).decode("ascii"), "filename": evidence_name(key),
+            "contentType": "text/html"}
+
+
 def evidence_name(key):
     return f"{key}-robot-log.html"
 
@@ -100,6 +117,7 @@ class Publisher:
         self.jira = jira  # JiraClient for the report attachments; None skips them (unit tests)
 
     def publish(self, output_xml, test_set, plan, summary, description, environment=None):
+        """test_set: the Test Set name, or a function giving each test's Test Set name (a run of several suites)."""
         output_xml = Path(output_xml)
         tests = read_output(output_xml)
         if not tests:
@@ -119,17 +137,21 @@ class Publisher:
         ids = [i["issueId"] for i in issues]
         keys = [i["key"] for i in issues]
 
-        set_key = self.ensure_container("Test Set", test_set, ids)
+        set_keys = [self.ensure_container("Test Set", name, set_ids)
+                    for name, set_ids in group_by_test_set(tests, ids, test_set).items()]
         plan_key = self.ensure_container("Test Plan", plan, ids)
 
-        payload = build_import_payload(self.project, tests, keys, summary, description, plan_key, environment)
+        evidence = [[test_log(output_xml, test, key)] for test, key in zip(tests, keys)]
+        size = sum(len(files[0]["data"]) for files in evidence) / 1e6
+        payload = build_import_payload(self.project, tests, keys, summary, description, plan_key, environment,
+                                       evidence)
         execution = self.client.import_execution(payload)
         exec_key = execution.get("key")
-        self.log(f"Test Execution {exec_key} created in Test Plan {plan_key}")
-        result = {"testExecution": exec_key, "testPlan": plan_key, "testSet": set_key, "tests": keys,
+        self.log(f"Test Execution {exec_key} created in Test Plan {plan_key}, with a Robot log of each of the "
+                 f"{len(tests)} tests as evidence ({size:.1f} MB in one upload)")
+        result = {"testExecution": exec_key, "testPlan": plan_key, "testSet": ", ".join(set_keys), "tests": keys,
                   "untagged": self.untagged(tests, keys), "skipped": len(skipped)}
 
-        self.attach_evidence(output_xml, tests, issues, execution["id"])
         if self.jira is not None:
             self.attach_reports(output_xml.parent, exec_key)
         return result
@@ -261,35 +283,6 @@ class Publisher:
 
     # --- Robot logs and reports ------------------------------------------------------------------
 
-    def attach_evidence(self, output_xml, tests, issues, execution_issue_id):
-        """A log.html of just that test on each test run."""
-        runs = self.wait_for_test_runs(execution_issue_id, issues)
-        with tempfile.TemporaryDirectory(prefix="xray-evidence-") as tmp:
-            for test, issue in zip(tests, issues):
-                run_id = runs[issue["issueId"]]
-                log = single_test_log(output_xml, test.robot_id, Path(tmp) / evidence_name(issue["key"]))
-                data = base64.b64encode(log.read_bytes()).decode("ascii")
-                self.client.add_evidence(run_id, log.name, "text/html", data)
-        self.log(f"Evidence: a Robot log attached to each of the {len(tests)} test runs")
-
-    def wait_for_test_runs(self, execution_issue_id, issues):
-        """The Test Execution's runs, as {test issue id: run id}, once Xray has created one for every test.
-        Asking again only reads, so it is safe to repeat."""
-        runs = self.client.find_test_runs(execution_issue_id)
-        for wait in RUN_WAITS:
-            missing = [i["key"] for i in issues if i["issueId"] not in runs]
-            if not missing:
-                return runs
-            self.log(f"Xray has not created the test runs for {len(missing)} tests yet: asking again in {wait} s")
-            time.sleep(wait)
-            runs = self.client.find_test_runs(execution_issue_id)
-        missing = [i["key"] for i in issues if i["issueId"] not in runs]
-        if missing:
-            raise ValueError(f"Xray has not created test runs for {', '.join(missing)} in the new Test Execution "
-                             f"{sum(RUN_WAITS)} s after the import: the results are in Xray, but without the "
-                             "per-test logs and report attachments")
-        return runs
-
     def attach_reports(self, results_dir, exec_key):
         """The run's full Robot report, log and output.xml on the Test Execution issue."""
         paths = [Path(results_dir) / name for name in REPORT_FILES if (Path(results_dir) / name).exists()]
@@ -307,14 +300,16 @@ def dry_run(output_xml, project_key, test_set, plan, summary, description, envir
     return {
         "note": "Dry run: nothing was sent to Xray. Keys in <...> are tests found or created by identity label.",
         "project": project_key,
-        "testSet": test_set,
+        "testSet": test_set if not callable(test_set) else "(each test's suite)",
         "testPlan": plan,
         "tests": [
-            {"summary": t.name, "key": k, "testType": TEST_TYPE, "labels": test_labels(t, project_key),
+            {"summary": t.name, "key": k, "testSet": test_set(t) if callable(test_set) else test_set,
+             "testType": TEST_TYPE, "labels": test_labels(t, project_key),
              "description": test_description(t), "definition": t.definition(),
              "evidence": evidence_name(k)}
             for t, k in zip(tests, keys)
         ],
+        # The real import also carries each test's log (base64) as evidence: named in "evidence" above
         "import": build_import_payload(project_key, tests, keys, summary, description, "<test plan>", environment),
         "testExecutionAttachments": [name for name in REPORT_FILES if (output_xml.parent / name).exists()],
         "untagged": [t.name for t in tests if not t.key_from_tags(project_key)],

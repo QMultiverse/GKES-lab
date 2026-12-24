@@ -2,6 +2,8 @@
 Command line for the Robot Framework -> Xray publisher.
 
   python -m xray_publisher publish --suite grpc --plan "Regression"
+  python -m xray_publisher publish --suite all --plan "Regression"    (results\all: one Test Execution, each
+                                                                      test in its own suite's Test Set)
   python -m xray_publisher publish --suite grpc --plan "Regression" --dry-run results/grpc/xray-preview.json
   python -m xray_publisher publish --output path/to/output.xml --test-set "My set" --plan "Regression"
   python -m xray_publisher check
@@ -34,6 +36,17 @@ SUITES = {
     "es": ("results/es/output.xml", "Elasticsearch", "elasticsearch-tests/tests/elasticsearch_tests.robot"),
     "e2e": ("results/e2e/output.xml", "End to end", "end-to-end/tests/employee_flow_tests.robot"),
 }
+ALL_OUTPUT = "results/all/output.xml"  # the suites' results merged by run.ps1 combine
+
+
+def suite_test_set(test):
+    """The Test Set of a test in the merged results: that of the suite whose .robot file it comes from."""
+    name = Path(test.source).name if test.source else ""
+    for _, test_set, robot_file in SUITES.values():
+        if Path(robot_file).name == name:
+            return test_set
+    raise ValueError(f"Test '{test.name}' comes from {test.source or 'an unknown file'}, which is not one of the "
+                     f"lab's suites: no Test Set for it")
 
 
 def main(argv=None):
@@ -42,7 +55,8 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
 
     pub = sub.add_parser("publish", help="publish a Robot output.xml to Xray (Jenkins only, or --dry-run)")
-    pub.add_argument("--suite", choices=sorted(SUITES), help="lab suite: sets --output and --test-set")
+    pub.add_argument("--suite", choices=sorted(SUITES) + ["all"],
+                     help="lab suite (sets --output and --test-set), or all: the merged results, as one Test Execution")
     pub.add_argument("--output", type=Path, help="Robot Framework output.xml")
     pub.add_argument("--project", default=os.environ.get("XRAY_PROJECT_KEY"), help="Jira project key (XRAY_PROJECT_KEY)")
     pub.add_argument("--test-set", help="Test Set name: found by exact name, created if missing")
@@ -67,7 +81,10 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     if args.command == "publish":
-        if args.suite:
+        if args.suite == "all":
+            args.output = args.output or Path(ALL_OUTPUT)
+            args.test_set = args.test_set or suite_test_set
+        elif args.suite:
             default_output, default_set, _ = SUITES[args.suite]
             args.output = args.output or Path(default_output)
             args.test_set = args.test_set or default_set
@@ -86,7 +103,8 @@ def publish(args):
     if not args.output.exists():
         raise FileNotFoundError(f"{args.output} not found: did the tests run?")
     build = os.environ.get("BUILD_URL")
-    summary = args.summary or f"{args.test_set} - {os.environ.get('JOB_NAME', 'local')} #{os.environ.get('BUILD_NUMBER', '-')}"
+    title = "All suites" if callable(args.test_set) else args.test_set
+    summary = args.summary or f"{title} - {os.environ.get('JOB_NAME', 'local')} #{os.environ.get('BUILD_NUMBER', '-')}"
     description = "\n".join(line for line in [
         "Robot Framework results published by xray_publisher.",
         f"Jenkins build: {build}" if build else "",
@@ -99,7 +117,7 @@ def publish(args):
         args.dry_run.parent.mkdir(parents=True, exist_ok=True)
         args.dry_run.write_text(json.dumps(preview, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"Dry run: {len(preview['tests'])} tests ({len(preview['untagged'])} without a key tag) -> "
-              f"Test Set '{args.test_set}', Test Plan '{args.plan}'. Nothing sent. Preview: {args.dry_run}")
+              f"Test Set '{preview['testSet']}', Test Plan '{args.plan}'. Nothing sent. Preview: {args.dry_run}")
         return 0
 
     if not build:
@@ -117,7 +135,7 @@ def publish(args):
     if result["testExecution"]:
         link = f" {jira.base_url}/browse/{result['testExecution']}"
         print(f"Published: Test Execution {result['testExecution']}{link} (Test Plan {result['testPlan']}, "
-              f"Test Set {result['testSet']})")
+              f"Test Set{'s' if ',' in result['testSet'] else ''} {result['testSet']})")
     return 0
 
 

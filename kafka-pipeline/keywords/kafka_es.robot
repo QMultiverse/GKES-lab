@@ -11,6 +11,18 @@ ${ES_HOST}          localhost
 ${ES_PORT}          9200
 
 *** Keywords ***
+Use Own Test Id
+    [Documentation]    Gives the test its own id (e.g. tc007-3f9a1c2e), sent in every message it produces as
+    ...                test_id. Searches filter on it, so tests can run in parallel (Pabot) without seeing,
+    ...                counting or deleting each other's messages. Set as the suite's Test Setup.
+    ${test_id}=    Evaluate    $TEST_NAME.split(':')[0].strip().lower() + '-' + __import__('uuid').uuid4().hex[:8]
+    Set Test Variable    ${TEST_ID}    ${test_id}
+
+Own Messages Query
+    [Documentation]    An Elasticsearch query for the messages this test produced (its test_id)
+    ${query}=    Evaluate    {"query": {"term": {"test_id.keyword": $TEST_ID}}}
+    RETURN    ${query}
+
 Setup Kafka ES Pipeline
     [Documentation]    Setup connections to Kafka and Elasticsearch.
     ...                With "--skip es" (Elasticsearch failed its health check) the tests tagged es are skipped,
@@ -45,6 +57,7 @@ Produce Employee Event
     ...    salary=${salary}
     ...    event_type=employee_update
     ...    timestamp=${EMPTY}
+    ...    test_id=${TEST_ID}
     
     ${result}=    Produce Message    ${topic}    ${message}
     Log    Produced message to partition ${result['partition']}, offset ${result['offset']}
@@ -68,6 +81,7 @@ Produce Multiple Employee Events
         ...    age=${age}
         ...    department=${dept}
         ...    salary=${salary}
+        ...    test_id=${TEST_ID}
         
         Append To List    ${messages}    ${message}
     END
@@ -78,16 +92,15 @@ Produce Multiple Employee Events
     RETURN    ${messages}
 
 Verify Messages In Elasticsearch
-    [Documentation]    Verify that Kafka messages appear in Elasticsearch
+    [Documentation]    Waits until this test's messages (its test_id) are in Elasticsearch; returns them
     [Arguments]    ${topic}    ${expected_count}    ${timeout}=60
-    
     ${index_pattern}=    Set Variable    kafka-messages-${topic}-*
-    
+    ${query}=    Own Messages Query
     ${messages}=    Wait For Kafka Messages In Elasticsearch
     ...    ${index_pattern}
     ...    ${expected_count}
     ...    ${timeout}
-    
+    ...    ${query}
     RETURN    ${messages}
 
 Verify Employee In Elasticsearch
@@ -114,24 +127,16 @@ Verify Pipeline Processed Message
     Verify Message Field    ${message}    kafka_partition
     Verify Message Field    ${message}    kafka_offset
 
-Cleanup Test Data
-    [Documentation]    Clean up test indices
-    [Arguments]    ${topic}
-    
-    ${index_pattern}=    Set Variable    kafka-messages-${topic}-*
-    Delete Kafka Index    ${index_pattern}
-    Log    Cleaned up indices: ${index_pattern}
-
 Wait And Verify Message Count
-    [Documentation]    Wait for specific count of messages in ES
+    [Documentation]    Waits for this test's messages, then checks there are exactly that many (no duplicates)
     [Arguments]    ${topic}    ${expected_count}    ${timeout}=60
-    
     ${messages}=    Verify Messages In Elasticsearch    ${topic}    ${expected_count}    ${timeout}
-    ${actual_count}=    Get Length    ${messages}
-    
+    # The wait returns at most the expected number: count again with room for extras
+    ${query}=    Own Messages Query
+    ${all}=    Search Kafka Messages    kafka-messages-${topic}-*    ${query}    ${{int($expected_count) + 10}}
+    ${actual_count}=    Get Length    ${all}
     Should Be Equal As Numbers    ${actual_count}    ${expected_count}
     ...    msg=Expected ${expected_count} messages, found ${actual_count}
-    
     RETURN    ${messages}
 
 Verify Message Has Required Fields
@@ -150,7 +155,8 @@ Search Messages By Department
     
     ${index_pattern}=    Set Variable    kafka-messages-${topic}-*
     
-    ${query}=    Evaluate    {"query": {"match": {"department": $department}}}
+    # Only this test's messages (its test_id)
+    ${query}=    Evaluate    {"query": {"bool": {"filter": [{"match": {"department": $department}}, {"term": {"test_id.keyword": $TEST_ID}}]}}}
     
     ${messages}=    Search Kafka Messages    ${index_pattern}    ${query}    100
     

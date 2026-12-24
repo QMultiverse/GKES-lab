@@ -57,9 +57,6 @@ TC004: Create New Employee
     [Documentation]    Create a new employee via gRPC and verify creation
     [Tags]    SCRUM-23    creation    modification    grpc
     
-    # Get initial count
-    ${initial_count}=    Get Employee Count
-    
     # Create new employee
     ${new_employee}=    Create Employee
     ...    David Miller
@@ -72,9 +69,9 @@ TC004: Create New Employee
     Employee Should Have Field    ${new_employee}    name    David Miller
     Employee Should Have Field    ${new_employee}    department    Finance
     
-    # Verify count increased
-    ${new_count}=    Get Employee Count
-    Should Be Equal As Numbers    ${new_count}    ${initial_count + 1}
+    # Verify it can be read back. Not the total count: tests running in parallel create and delete too
+    ${read_back}=    Get Employee By ID    ${new_employee['id']}
+    Employee Should Have Field    ${read_back}    email    david.miller@company.com
     
     Log    Created employee ID: ${new_employee['id']}
 
@@ -109,9 +106,6 @@ TC006: Delete Employee
     ${test_emp}=    Create Test Employee    Delete Me
     ${emp_id}=    Get From Dictionary    ${test_emp}    id
     
-    # Get count before deletion
-    ${count_before}=    Get Employee Count
-    
     # Delete employee
     ${result}=    Delete Employee    ${emp_id}
     
@@ -119,9 +113,8 @@ TC006: Delete Employee
     Dictionary Should Contain Key    ${result}    success
     Should Be True    ${result['success']}
     
-    # Verify count decreased
-    ${count_after}=    Get Employee Count
-    Should Be Equal As Numbers    ${count_after}    ${count_before - 1}
+    # Verify it is gone. Not the total count: tests running in parallel create and delete too
+    Run Keyword And Expect Error    *NOT_FOUND*    Get Employee By ID    ${emp_id}
     
     Log    Deleted employee ID ${emp_id}
 
@@ -216,16 +209,18 @@ TC012: Create Multiple Employees
     [Documentation]    Create multiple employees in sequence
     [Tags]    SCRUM-31    creation    batch    grpc
     
-    ${initial_count}=    Get Employee Count
-    
     # Create multiple employees
     ${emp1}=    Create Test Employee    Test User 1    QA
     ${emp2}=    Create Test Employee    Test User 2    QA
     ${emp3}=    Create Test Employee    Test User 3    QA
     
-    # Verify all created
-    ${new_count}=    Get Employee Count
-    Should Be Equal As Numbers    ${new_count}    ${initial_count + 3}
+    # Verify each can be read back, with its own id. Not the total count: tests running in parallel create too
+    FOR    ${emp}    IN    ${emp1}    ${emp2}    ${emp3}
+        ${read_back}=    Get Employee By ID    ${emp['id']}
+        Employee Should Have Field    ${read_back}    name    ${emp['name']}
+    END
+    Should Not Be Equal    ${emp1['id']}    ${emp2['id']}
+    Should Not Be Equal    ${emp2['id']}    ${emp3['id']}
     
     # Search for QA employees
     ${qa_employees}=    Search Employees By Department    QA
