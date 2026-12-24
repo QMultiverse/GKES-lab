@@ -10,9 +10,11 @@ to Xray (Jira project `SCRUM`):
 | `lab-es` | `jenkins/Jenkinsfile.es` | es | Elasticsearch | yes |
 | `lab-e2e` | `jenkins/Jenkinsfile.e2e` | e2e | End to end | yes |
 | `lab-all` | `jenkins/Jenkinsfile.all` | grpc, kafka, es, e2e | all four | yes |
+| `lab-healthcheck` | `jenkins/Jenkinsfile.healthcheck` | the `healthcheck` tests of grpc, es, kafka | none (not published) | yes |
 
-Every build: **Setup → Test: \<suite\> (one stage per suite) → Robot report → Publish to Xray → Cleanup**
-(`jenkins/lab-pipeline.groovy`, shared by all five jobs).
+Every build: **Setup → Health status → Test: \<suite\> (one stage per suite) → Robot report → Publish to Xray →
+Cleanup** (`jenkins/lab-pipeline.groovy`, shared by all the jobs). See [Health check](#health-check) for how
+unhealthy services skip tests.
 
 `lab-all` runs the suites one after the other: failed tests make the build UNSTABLE and the next suite still
 runs; Docker starts with the first suite that needs it and stops once at the end. Jenkins shows one Robot
@@ -99,7 +101,11 @@ Both credentials and `JIRA_BASE_URL` are required: the publish stops before send
 The jobs check the code out from GitHub: https://github.com/QMultiverse/GKES-lab (public, so no
 credentials are needed).
 
-### 5. The jobs
+### 5. Copy Artifact plugin
+Manage Jenkins → Plugins → Available plugins → **Copy Artifact** → Install. The suite jobs use it to read the last
+`lab-healthcheck` result.
+
+### 6. The jobs
 Create `lab-grpc` first; for the others, New Item → name → **Copy from** `lab-grpc` and change only the
 **Script Path**: the parameters and settings come along. For each row of the table: New Item → name → **Pipeline** → Pipeline section: **Pipeline script from SCM**,
 Git, `https://github.com/QMultiverse/GKES-lab.git` (no credentials), branch `*/main`, **Script Path** as in the table.
@@ -111,6 +117,12 @@ In the same job's **General** section:
 
 The parameters are configured here in Jenkins, not in the pipeline script: `lab-pipeline.groovy` never calls
 `properties()`, which would overwrite them.
+
+`lab-healthcheck` (copy of `lab-grpc`, Script Path `jenkins/Jenkinsfile.healthcheck`) also needs:
+- **Build Triggers → Build periodically**: `H/10 * * * *` (every 10 minutes)
+- **Permission to Copy Artifact**: ticked, projects `lab-*`, so the suite jobs may read its result
+- Parameter **`STOP_DOCKER` unticked**, so the stack stays up between runs (the suite jobs' Cleanup still stops
+  it; the next health check starts it again). `LAB_ENVIRONMENT`, `TEST_PLAN` and `PUBLISH_TO_XRAY` are not used.
 
 ## Parameters
 
@@ -126,6 +138,40 @@ defaults above. A Choice parameter lists the default first; put the job's usual 
 String parameter instead if you need free text.
 
 The build's name shows the environment (e.g. `#3 squad`), and its description the Xray Test Execution.
+
+## Health check
+Every Robot test is tagged, in its own `[Tags]`, with the services it uses, and each service has one test
+tagged `healthcheck` (the suites' TC001):
+
+| Tests | Service tags | Health check test |
+|---|---|---|
+| gRPC TC001–TC015 | `grpc` | TC001: Verify GRPC Server Connection |
+| Elasticsearch TC001–TC010 | `es` | TC001: Verify Elasticsearch Connection |
+| Kafka TC001–TC003 (connection, topic, produce) | `kafka` | TC001: Verify Kafka Connection |
+| Kafka TC004–TC015 (verified in Elasticsearch) | `kafka` `es` | |
+| End to end E2E001–E2E003 | `grpc` `kafka` `es` | (none: depends on the three above) |
+
+A test is skipped when any of its services is unhealthy. So with Elasticsearch down, Kafka TC001–TC003 still
+run: the Kafka suite setup connects to Elasticsearch only when `es` is not skipped, and `run.ps1` starts Kafka
+alone (not Elasticsearch and Logstash). Tag new tests the same way.
+
+- **`lab-healthcheck`** runs every 10 minutes: `.\run.ps1 health` runs the `healthcheck` tests, each service
+  on its own (Kafka's without Elasticsearch), and writes
+  `results/healthcheck.json` (time, and per service PASS or FAIL), which the job archives. Its build is red when
+  a service is unhealthy; its description lists each service's status. Nothing is published to Xray: the same
+  TC001 tests are published by the suite jobs.
+- **The suite jobs**, in the *Health status* stage, read the last completed `lab-healthcheck` build's
+  `healthcheck.json` (Copy Artifact). For every unhealthy service they pass `--skip <service>` to Robot, which
+  marks the tests tagged with it **SKIP** without running them; `run.ps1` starts only what the remaining tests
+  need (nothing, for a fully skipped suite). The stage and the build turn **yellow (UNSTABLE)** with e.g.
+  "15 kafka tests skipped: es failed the health check (lab-healthcheck, 4 min ago)".
+- **No result, or one older than `HEALTHCHECK_MAX_AGE_MINUTES`** (default 20; set it as a job parameter or a
+  global variable to change it): nothing is skipped, every test runs.
+- **Xray**: skipped tests are left out of the import; a suite whose tests were all skipped publishes nothing,
+  and the build description says "skipped, nothing published".
+- Locally: `.\run.ps1 health`, or skip services by hand, e.g. `.\run.ps1 test kafka --skip es`.
+- `run.ps1`'s suites table lists the services every test of a suite is tagged with; keep it in step with the
+  tests' tags.
 
 ## Robot tests and their Xray keys
 Each Robot test carries its Xray key as a tag, so the link is visible in the `.robot` file and the report:

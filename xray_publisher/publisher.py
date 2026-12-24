@@ -102,6 +102,15 @@ class Publisher:
         if not tests:
             raise ValueError(f"No tests in {output_xml}")
         self.log(f"{len(tests)} Robot tests in {output_xml}")
+        skipped = [t for t in tests if t.skipped_by_option]
+        tests = [t for t in tests if not t.skipped_by_option]
+        if skipped:
+            self.log(f"{len(skipped)} tests were skipped with --skip (a service failed its health check): "
+                     "not published")
+        if not tests:
+            self.log("No tests ran: nothing published to Xray")
+            return {"testExecution": None, "testPlan": None, "testSet": None, "tests": [], "untagged": [],
+                    "skipped": len(skipped)}
 
         issues = self.sync_tests(tests)
         ids = [i["issueId"] for i in issues]
@@ -115,7 +124,7 @@ class Publisher:
         exec_key = execution.get("key")
         self.log(f"Test Execution {exec_key} created in Test Plan {plan_key}")
         result = {"testExecution": exec_key, "testPlan": plan_key, "testSet": set_key, "tests": keys,
-                  "untagged": self.untagged(tests, keys)}
+                  "untagged": self.untagged(tests, keys), "skipped": len(skipped)}
 
         self.attach_evidence(output_xml, tests, issues, execution["id"])
         if self.jira is not None:

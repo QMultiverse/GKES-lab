@@ -114,9 +114,10 @@ def publish(args):
     if args.result_file:
         args.result_file.parent.mkdir(parents=True, exist_ok=True)
         args.result_file.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    link = f" {jira.base_url}/browse/{result['testExecution']}"
-    print(f"Published: Test Execution {result['testExecution']}{link} (Test Plan {result['testPlan']}, "
-          f"Test Set {result['testSet']})")
+    if result["testExecution"]:
+        link = f" {jira.base_url}/browse/{result['testExecution']}"
+        print(f"Published: Test Execution {result['testExecution']}{link} (Test Plan {result['testPlan']}, "
+              f"Test Set {result['testSet']})")
     return 0
 
 

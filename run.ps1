@@ -13,6 +13,8 @@
                              e.g. .\run.ps1 test grpc --include smoke
                              Docker groups the suite needs are started for you.
   combine                    merge the suites' last results into results\all (report.html, log.html)
+  health                     run the healthcheck tests of grpc, es and kafka; writes results\healthcheck.json
+                             (used by the lab-healthcheck job; the other jobs skip tests of unhealthy services)
   xray-preview <suite>       show what Jenkins would publish to Xray for a suite's last results
                              (written to results\<suite>\xray-preview.json; nothing is uploaded)
   xray-tags <suite>          add the tests' Xray keys (e.g. SCRUM-20) as tags in the suite's .robot file
@@ -66,6 +68,12 @@ function Start-Stack([string] $Group) {
     if ($LASTEXITCODE -ne 0) { throw "Docker group '$Group' did not become healthy: try .\run.ps1 logs" }
 }
 
+function Start-KafkaOnly {
+    Write-Step "Starting Kafka only (Elasticsearch is skipped)"
+    docker compose --profile kafka up -d --wait kafka kafka-init | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Kafka did not become healthy: try .\run.ps1 logs" }
+}
+
 function Start-GrpcServer([bool] $WithKafka) {
     if (Test-Port $GrpcPort) {
         throw "Port $GrpcPort is already in use: stop the gRPC server running there first."
@@ -95,12 +103,24 @@ function Stop-GrpcServer($Proc) {
     }
 }
 
-# The suites: Robot suite name (also the start of every test's long name in Xray) and test folder
+# The suites: Robot suite name (also the start of every test's long name in Xray), test folder, and the services
+# EVERY test of the suite is tagged with (each test's [Tags] name the services it uses). "--skip <service>" (from
+# a failed health check) on one of these skips the whole suite, so run.ps1 starts nothing for it. The Kafka suite
+# also has Kafka-only tests (TC001-TC003): with "--skip es" they still run, against Kafka alone.
 $Suites = [ordered]@{
-    grpc  = @{ Name = "gRPC service";   Tests = "grpc-service\tests" }
-    es    = @{ Name = "Elasticsearch";  Tests = "elasticsearch-tests\tests" }
-    kafka = @{ Name = "Kafka pipeline"; Tests = "kafka-pipeline\tests" }
-    e2e   = @{ Name = "End to end";     Tests = "end-to-end\tests" }
+    grpc  = @{ Name = "gRPC service";   Tests = "grpc-service\tests";        Services = @("grpc") }
+    es    = @{ Name = "Elasticsearch";  Tests = "elasticsearch-tests\tests"; Services = @("es") }
+    kafka = @{ Name = "Kafka pipeline"; Tests = "kafka-pipeline\tests";      Services = @("kafka") }
+    e2e   = @{ Name = "End to end";     Tests = "end-to-end\tests";          Services = @("grpc", "kafka", "es") }
+}
+
+function Get-SkippedServices {
+    # The values of --skip in the Robot arguments, e.g. ".\run.ps1 test kafka --skip es"
+    $skipped = @()
+    for ($i = 0; $i -lt $RobotArgs.Count - 1; $i++) {
+        if ($RobotArgs[$i] -eq "--skip") { $skipped += $RobotArgs[$i + 1] }
+    }
+    return $skipped
 }
 
 function Assert-Suite([string] $Suite) {
@@ -116,13 +136,28 @@ function Invoke-Robot([string] $Name, [string] $OutDir, [string] $Tests) {
 function Invoke-Suite([string] $Suite) {
     if (-not $Suites.Contains($Suite)) { throw "Unknown suite '$Suite': use grpc, es, kafka, e2e or all." }
     $s = $Suites[$Suite]
+    $skipped = @($s.Services | Where-Object { $_ -in (Get-SkippedServices) })
+    if ($skipped) {
+        # Every test of the suite is tagged with one of these services, so Robot skips them all (and their suite
+        # setup): nothing to start
+        Write-Step "Skipping the $($s.Name) tests: $($skipped -join ', ') skipped, so no services are started"
+        return Invoke-Robot $s.Name $Suite $s.Tests
+    }
     switch ($Suite) {
         "grpc" {
             $server = Start-GrpcServer $false
             try { return Invoke-Robot $s.Name $Suite $s.Tests } finally { Stop-GrpcServer $server }
         }
         "es" { Start-Stack "es"; return Invoke-Robot $s.Name $Suite $s.Tests }
-        "kafka" { Start-Stack "kafka"; return Invoke-Robot $s.Name $Suite $s.Tests }
+        "kafka" {
+            if ("es" -in (Get-SkippedServices)) {
+                # Only the Kafka-only tests run: start Kafka (and its topics), not Elasticsearch and Logstash
+                Start-KafkaOnly
+            } else {
+                Start-Stack "kafka"
+            }
+            return Invoke-Robot $s.Name $Suite $s.Tests
+        }
         "e2e" {
             Start-Stack "kafka"
             $server = Start-GrpcServer $true
@@ -138,6 +173,55 @@ function Merge-Results {
     & $Py -m robot.rebot --name "gRPC Kafka Elasticsearch lab" --outputdir (Join-Path $Results "all") --output output.xml $outputs | Out-Null
     # rebot exits with the number of failed tests: only 252 and above mean it could not combine them
     if ($LASTEXITCODE -ge 252) { throw "Combining the results failed" }
+}
+
+# --- Health check ------------------------------------------------------------------------------
+# Each service has a test tagged healthcheck in its suite (grpc, es, kafka). The status file says, per service,
+# whether its health checks passed; the Jenkins jobs skip the tests tagged with an unhealthy service.
+
+function Get-RobotTotals([string] $Output) {
+    $total = ([xml](Get-Content $Output -Raw -Encoding UTF8)).robot.statistics.total.stat
+    return @{ passed = [int]$total.pass; failed = [int]$total.fail; skipped = [int]$total.skip }
+}
+
+function Invoke-HealthCheck {
+    $baseArgs = @("--include", "healthcheck") + $RobotArgs
+    $services = [ordered]@{}
+    foreach ($suite in @("grpc", "es", "kafka")) {
+        # Each service on its own: Kafka's health check (tagged kafka only) runs with "--skip es", so it needs
+        # neither Elasticsearch nor Logstash
+        $script:RobotArgs = if ($suite -eq "kafka") { $baseArgs + @("--skip", "es") } else { $baseArgs }
+        $output = Join-Path $Results "$suite\output.xml"
+        Remove-Item $output -ErrorAction SilentlyContinue
+        $problem = $null
+        try { Invoke-Suite $suite | Out-Null } catch { $problem = $_.Exception.Message }
+        if (Test-Path $output) {
+            $totals = Get-RobotTotals $output
+            $healthy = $totals.passed -gt 0 -and $totals.failed -eq 0
+        } else {
+            $totals = @{ passed = 0; failed = 0; skipped = 0 }
+            $healthy = $false
+            if (-not $problem) { $problem = "no results" }
+        }
+        $entry = [ordered]@{ status = $(if ($healthy) { "PASS" } else { "FAIL" }) }
+        foreach ($k in @("passed", "failed", "skipped")) { $entry[$k] = $totals[$k] }
+        if ($problem) { $entry["problem"] = $problem }
+        $services[$suite] = $entry
+        $colour = if ($healthy) { "Green" } else { "Red" }
+        Write-Host ("{0,-6} {1}{2}" -f $suite, $services[$suite].status, $(if ($problem) { "  ($problem)" } else { "" })) -ForegroundColor $colour
+    }
+    $status = [ordered]@{
+        time     = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        build    = $env:BUILD_URL
+        services = $services
+    }
+    $file = Join-Path $Results "healthcheck.json"
+    # UTF-8 without a byte order mark, so any JSON reader can load it
+    [System.IO.File]::WriteAllText($file, ($status | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding $false))
+    Write-Step "Health status written to results\healthcheck.json"
+    $unhealthy = @($services.Keys | Where-Object { $services[$_].status -ne "PASS" })
+    if ($unhealthy) { Write-Host "Unhealthy: $($unhealthy -join ', ')" -ForegroundColor Red; return 1 }
+    return 0
 }
 
 # --- Xray preview and tags ---------------------------------------------------------------------
@@ -225,7 +309,8 @@ switch ($Command) {
     }
     "xray-preview" { Assert-Venv; Show-XrayPreview $Target }
     "combine" { Assert-Venv; Merge-Results; Write-Host "Report: results\all\report.html" }
+    "health" { Assert-Venv; exit (Invoke-HealthCheck) }
     "xray-tags" { Assert-Venv; Add-XrayTags $Target }
     "xray-create" { Assert-Venv; New-XrayTests $Target }
-    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 23) | Select-Object -Skip 1 -First 21 }
+    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 25) | Select-Object -Skip 1 -First 23 }
 }

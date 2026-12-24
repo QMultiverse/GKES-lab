@@ -6,6 +6,7 @@ Xray client records the calls, so nothing is sent anywhere.
 """
 
 import base64
+import dataclasses
 import json
 import os
 import shutil
@@ -42,6 +43,7 @@ Passing Test
     [Teardown]    Log    cleaning up
 
 Failing Test
+    [Tags]    other
     Log    before
     Should Be Equal    1    2    msg=numbers differ
     Log    never reached
@@ -306,6 +308,37 @@ class PublisherTests(RobotFixture):
         test_set = next(c for c in xray.calls if c[0] == "create_test_set")
         self.assertEqual(test_set[2], ["5", xray.created[0]])  # the existing test and the new one
         self.assertNotIn("import_execution", xray.names())  # never results
+
+    def run_with_skip(self, name, skip):
+        """The sample suite run again with --skip, into its own output.xml."""
+        output = self.dir / f"{name}.xml"
+        with open(os.devnull, "w") as null:
+            robot.run(str(self.dir / "sample_tests.robot"), output=str(output), log="NONE", report="NONE",
+                      skip=skip, stdout=null, stderr=null)
+        return output
+
+    def test_tests_skipped_by_an_unhealthy_service_are_not_published(self):
+        output = self.run_with_skip("skip-smoke", ["smoke"])  # only "Passing Test" is tagged smoke
+        xray = FakeXray(existing=[self.tagged_test_in_xray()])
+        result = Publisher(xray, "SCRUM", log=lambda _: None).publish(output, "Sample set", "Regression", "s", "d")
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(len(xray.imported["tests"]), 2)
+        self.assertNotIn("Passing Test", [c[1] for c in xray.calls if c[0] == "create_test"])
+
+    def test_a_fully_skipped_suite_publishes_nothing(self):
+        output = self.run_with_skip("skip-all", ["smoke", "SCRUM-42", "other"])
+        self.assertTrue(all(t.skipped_by_option for t in read_output(output)))
+        xray = FakeXray()
+        result = Publisher(xray, "SCRUM", log=lambda _: None).publish(output, "Sample set", "Regression", "s", "d")
+        self.assertIsNone(result["testExecution"])
+        self.assertEqual(xray.calls, [])
+
+    def test_only_the_skip_option_counts_as_a_health_skip(self):
+        self.assertFalse(read_output(self.output)[0].skipped_by_option)  # a test that ran
+        output = self.run_with_skip("skip-pattern", ["smo*"])  # a pattern: "... tag pattern."
+        self.assertTrue(read_output(output)[0].skipped_by_option)
+        skipped_in_test = dataclasses.replace(self.tests[0], status="TODO", message="Skipped by the test itself")
+        self.assertFalse(skipped_in_test.skipped_by_option)
 
     def test_tag_for_a_missing_test_is_an_error(self):
         with self.assertRaisesRegex(ValueError, "SCRUM-42"):

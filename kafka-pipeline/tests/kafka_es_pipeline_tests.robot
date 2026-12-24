@@ -14,7 +14,7 @@ ${ACTIONS_TOPIC}     user-actions
 *** Test Cases ***
 TC001: Verify Kafka Connection
     [Documentation]    Verify successful connection to Kafka cluster
-    [Tags]    smoke    connection    SCRUM-56
+    [Tags]    smoke    connection    SCRUM-56    healthcheck    kafka
     
     ${topics}=    List Topics
     Log    Available topics: ${topics}
@@ -23,7 +23,7 @@ TC001: Verify Kafka Connection
 
 TC002: Create Employee Events Topic
     [Documentation]    Create Kafka topic for employee events
-    [Tags]    setup    topics    SCRUM-57
+    [Tags]    setup    topics    SCRUM-57    kafka
     
     Create Test Topic    ${EMPLOYEE_TOPIC}    3
     
@@ -32,7 +32,7 @@ TC002: Create Employee Events Topic
 
 TC003: Produce Single Employee Event
     [Documentation]    Produce single employee event to Kafka
-    [Tags]    produce    single    SCRUM-58
+    [Tags]    produce    single    SCRUM-58    kafka
     
     ${message}=    Produce Employee Event
     ...    John Doe
@@ -46,7 +46,7 @@ TC003: Produce Single Employee Event
 
 TC004: Verify Message In Elasticsearch
     [Documentation]    Verify Kafka message appears in Elasticsearch via Logstash
-    [Tags]    pipeline    integration    smoke    SCRUM-59
+    [Tags]    pipeline    integration    smoke    SCRUM-59    kafka    es
     
     # Produce message
     ${message}=    Produce Employee Event
@@ -69,7 +69,7 @@ TC004: Verify Message In Elasticsearch
 
 TC005: Produce Multiple Employee Events
     [Documentation]    Produce multiple employee events and verify in Elasticsearch
-    [Tags]    produce    multiple    pipeline    SCRUM-60
+    [Tags]    produce    multiple    pipeline    SCRUM-60    kafka    es
     
     # Clean up first
     Cleanup Test Data    ${EMPLOYEE_TOPIC}
@@ -90,7 +90,7 @@ TC005: Produce Multiple Employee Events
 
 TC006: Verify Logstash Pipeline Metadata
     [Documentation]    Verify Logstash adds pipeline metadata to messages
-    [Tags]    pipeline    metadata    SCRUM-61
+    [Tags]    pipeline    metadata    SCRUM-61    kafka    es
     
     # Produce message
     Produce Employee Event
@@ -114,7 +114,7 @@ TC006: Verify Logstash Pipeline Metadata
 
 TC007: Search By Department In Elasticsearch
     [Documentation]    Search for employees by department in Elasticsearch
-    [Tags]    search    query    SCRUM-62
+    [Tags]    search    query    SCRUM-62    kafka    es
     
     # Clean up
     Cleanup Test Data    ${EMPLOYEE_TOPIC}
@@ -140,7 +140,7 @@ TC007: Search By Department In Elasticsearch
 
 TC008: Verify Salary Category Field
     [Documentation]    Verify Logstash adds salary_category field based on salary
-    [Tags]    transformation    filter    SCRUM-63
+    [Tags]    transformation    filter    SCRUM-63    kafka    es
     
     # Clean up
     Cleanup Test Data    ${EMPLOYEE_TOPIC}
@@ -172,7 +172,7 @@ TC008: Verify Salary Category Field
 
 TC009: Test Multiple Topics
     [Documentation]    Test messages from multiple Kafka topics
-    [Tags]    topics    multiple    SCRUM-64
+    [Tags]    topics    multiple    SCRUM-64    kafka    es
     
     # Create additional topics
     Create Test Topic    ${LOGS_TOPIC}    1
@@ -194,7 +194,7 @@ TC009: Test Multiple Topics
 
 TC010: Verify Kafka Offset Tracking
     [Documentation]    Verify Kafka offset is tracked in Elasticsearch
-    [Tags]    kafka    offset    SCRUM-65
+    [Tags]    kafka    offset    SCRUM-65    es
     
     # Clean up
     Cleanup Test Data    ${EMPLOYEE_TOPIC}
@@ -217,7 +217,7 @@ TC010: Verify Kafka Offset Tracking
 
 TC011: High Volume Message Test
     [Documentation]    Test pipeline with high volume of messages
-    [Tags]    performance    volume    SCRUM-66
+    [Tags]    performance    volume    SCRUM-66    kafka    es
     
     # Clean up
     Cleanup Test Data    ${EMPLOYEE_TOPIC}
@@ -235,7 +235,7 @@ TC011: High Volume Message Test
 
 TC012: Verify Event Type Field
     [Documentation]    Verify Logstash adds event_type based on topic
-    [Tags]    transformation    event_type    SCRUM-67
+    [Tags]    transformation    event_type    SCRUM-67    kafka    es
     
     # Produce to employee topic
     Produce Employee Event    Test User    25    QA    55000    ${EMPLOYEE_TOPIC}
@@ -249,7 +249,7 @@ TC012: Verify Event Type Field
 
 TC013: Verify Timestamp Fields
     [Documentation]    Verify @timestamp and processed_at fields exist
-    [Tags]    timestamp    metadata    SCRUM-68
+    [Tags]    timestamp    metadata    SCRUM-68    kafka    es
     
     # Produce message
     Produce Employee Event    Time Test    30    IT    70000    ${EMPLOYEE_TOPIC}
@@ -264,7 +264,7 @@ TC013: Verify Timestamp Fields
 
 TC014: End-to-End Pipeline Verification
     [Documentation]    Complete end-to-end pipeline test
-    [Tags]    e2e    integration    SCRUM-69
+    [Tags]    e2e    integration    SCRUM-69    kafka    es
     
     # Clean up
     Cleanup Test Data    ${EMPLOYEE_TOPIC}
@@ -298,7 +298,7 @@ TC014: End-to-End Pipeline Verification
 
 TC015: Verify Index Naming Pattern
     [Documentation]    Verify Elasticsearch indices follow expected naming pattern
-    [Tags]    index    naming    SCRUM-70
+    [Tags]    index    naming    SCRUM-70    kafka    es
     
     # Produce message
     Produce Employee Event    Index Test    30    Dev    70000    ${EMPLOYEE_TOPIC}

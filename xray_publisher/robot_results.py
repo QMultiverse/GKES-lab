@@ -25,6 +25,9 @@ TEST_STATUS = {"PASS": "PASSED", "FAIL": "FAILED", "SKIP": "TODO", "NOT RUN": "T
 STEP_STATUS = {"PASS": "PASSED", "FAIL": "FAILED", "SKIP": "TODO", "NOT RUN": "TODO", "NOT SET": "TODO"}
 
 COMPOUND = {"FOR", "WHILE", "IF/ELSE ROOT", "TRY/EXCEPT ROOT", "GROUP"}
+# What Robot writes on a test skipped by "--skip <tag>": "Test skipped using 'es' tag.", "... 'es' and 'kafka' tags.",
+# or "... tag pattern(s)." when a pattern has a wildcard or an operator
+SKIP_OPTION_MESSAGE = re.compile(r"^Test skipped using '.+' tag( pattern)?s?\.$")
 KEYWORDS = {"KEYWORD", "SETUP", "TEARDOWN"}
 
 
@@ -70,6 +73,12 @@ class RobotTest:
     def key_from_tags(self, project_key):
         """A tag such as SCRUM-25 links the test to its Xray Test explicitly."""
         return key_from_tags(self.tags, project_key)
+
+    @property
+    def skipped_by_option(self):
+        """Skipped with Robot's --skip option, i.e. because a service it depends on failed its health check:
+        the test did not run at all, so it is not published."""
+        return self.status == "TODO" and bool(SKIP_OPTION_MESSAGE.match(self.message or ""))
 
     @property
     def relative_source(self):

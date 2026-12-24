@@ -1,4 +1,5 @@
-// Shared pipeline for the lab's suites, loaded by jenkins/Jenkinsfile.<name>, for one suite or several in a row:
+// Shared pipeline for the lab's suites, loaded by jenkins/Jenkinsfile.<name>, for one suite or several in a row
+// (run), and for the health check job (healthcheck, Jenkinsfile.healthcheck):
 //   setup -> run each Robot suite -> Robot report in Jenkins -> publish each suite to Xray -> stop Docker
 //
 //   lab.run(suites: ['grpc'], usesDocker: false)                          one suite (Jenkinsfile.grpc)
@@ -50,15 +51,33 @@ def run(Map cfg) {
                 '''
             }
 
+            // Services whose health check failed in the last lab-healthcheck run: their tests are skipped
+            Map health = [unhealthy: [], note: '']
+            stage('Health status') {
+                health = healthStatus()
+            }
+
             for (String suite : suites) {
                 stage("Test: ${suite}") {
-                    withEnv(["LAB_SUITE=${suite}"]) {
+                    withEnv(["LAB_SUITE=${suite}", "LAB_SKIP=${health.unhealthy.join(' ')}"]) {
                         // Failed tests make the build UNSTABLE and the pipeline carries on, so they still reach Xray
                         catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
                             powershell '''
+                                # --skip <service>: Robot skips the tests tagged with it (see the suites' Test Tags)
+                                $skip = @()
+                                foreach ($s in ($env:LAB_SKIP -split ' ' | Where-Object { $_ })) { $skip += @('--skip', $s) }
                                 .\\run.ps1 test $env:LAB_SUITE --variable "LAB_ENVIRONMENT:$env:LAB_ENVIRONMENT" `
-                                    --metadata "Environment:$env:LAB_ENVIRONMENT"
+                                    --metadata "Environment:$env:LAB_ENVIRONMENT" @skip
                             '''
+                        }
+                        if (health.unhealthy && fileExists("results/${suite}/output.xml")) {
+                            int skipped = powershell(returnStdout: true, script: '''
+                                @(Select-String -Path "results\\$env:LAB_SUITE\\output.xml" `
+                                    -Pattern "<status status=.SKIP.[^>]*>Test skipped using '").Count
+                            ''').trim() as Integer
+                            if (skipped > 0) {
+                                unstable "${skipped} ${suite} tests skipped: ${health.note}"
+                            }
                         }
                     }
                 }
@@ -143,10 +162,99 @@ def publish(String suite) {
         ''').trim()
         archiveArtifacts artifacts: "results/${suite}/xray-result.json", allowEmptyArchive: true
         String[] parts = summary.split('\\|')
+        String key = parts.length > 0 ? parts[0].trim() : ''
         String untagged = parts.length > 1 ? parts[1] : '0'
-        outcome = parts[0] + (untagged != '0' ? " (${untagged} untagged)" : '')
+        // No Test Execution: every test was skipped (unhealthy service), so nothing was published
+        outcome = key ? key + (untagged != '0' ? " (${untagged} untagged)" : '') : 'skipped, nothing published'
     }
     return outcome
+}
+
+// The last lab-healthcheck result (Copy Artifact plugin), as [unhealthy: ['kafka', ...], note: '...'].
+// No result, or one older than HEALTHCHECK_MAX_AGE_MINUTES (default 20): nothing is skipped, every test runs.
+def healthStatus() {
+    String job = env.HEALTHCHECK_JOB ?: 'lab-healthcheck'
+    int maxAge = (params.HEALTHCHECK_MAX_AGE_MINUTES ?: env.HEALTHCHECK_MAX_AGE_MINUTES ?: '20') as Integer
+    powershell 'Remove-Item -Recurse -Force health-status -ErrorAction SilentlyContinue; exit 0'
+    copyArtifacts(projectName: job, selector: lastCompleted(), filter: 'results/healthcheck.json',
+                  target: 'health-status', flatten: true, optional: true)
+    // "none", or "<age in minutes>|<unhealthy services, comma separated>|<healthcheck build URL>"
+    String status = powershell(returnStdout: true, script: '''
+        $f = "health-status\\healthcheck.json"
+        if (-not (Test-Path $f)) { "none"; exit 0 }
+        $h = Get-Content $f -Raw | ConvertFrom-Json
+        $age = [int][math]::Floor(((Get-Date).ToUniversalTime() - ([datetime]$h.time).ToUniversalTime()).TotalMinutes)
+        $bad = @($h.services.PSObject.Properties | Where-Object { $_.Value.status -ne 'PASS' } | ForEach-Object { $_.Name })
+        "$age|$($bad -join ',')|$($h.build)"
+    ''').trim()
+
+    if (status == 'none') {
+        echo "No ${job} result yet: every test runs"
+        return [unhealthy: [], note: '']
+    }
+    String[] parts = status.split('\\|', -1)
+    int age = parts[0] as Integer
+    List unhealthy = []
+    for (String service : parts[1].split(',')) {
+        if (service.trim()) {
+            unhealthy.add(service.trim())
+        }
+    }
+    String source = "${job}, ${age} min ago (${parts[2]})"
+    if (age > maxAge) {
+        echo "The last ${job} result is ${age} min old (more than ${maxAge}): every test runs"
+        return [unhealthy: [], note: '']
+    }
+    if (!unhealthy) {
+        echo "All services healthy (${source})"
+        return [unhealthy: [], note: '']
+    }
+    String note = "${unhealthy.join(', ')} failed the health check (${source})"
+    echo "${note}: tests tagged ${unhealthy.join(' or ')} are skipped"
+    return [unhealthy: unhealthy, note: note]
+}
+
+// The lab-healthcheck job (Jenkinsfile.healthcheck): runs the healthcheck tests of grpc, es and kafka and archives
+// results/healthcheck.json for the other jobs. Nothing goes to Xray: the same tests are published by the suite jobs.
+// Meant to run every 10 minutes (Build periodically), with STOP_DOCKER unticked so the stack stays up.
+def healthcheck() {
+    currentBuild.displayName = "#${currentBuild.number}"
+    int rc = 0
+    try {
+        stage('Setup') {
+            powershell '''
+                foreach ($s in 'grpc', 'es', 'kafka', 'all') {
+                    Remove-Item -Recurse -Force "results\\$s" -ErrorAction SilentlyContinue
+                }
+                Remove-Item -Force results\\healthcheck.json -ErrorAction SilentlyContinue
+                .\\run.ps1 setup
+            '''
+        }
+        stage('Health check') {
+            rc = powershell(returnStatus: true, script: '.\\run.ps1 health')
+            archiveArtifacts artifacts: 'results/healthcheck.json', allowEmptyArchive: false
+            currentBuild.description = powershell(returnStdout: true, script: '''
+                $h = Get-Content results\\healthcheck.json -Raw | ConvertFrom-Json
+                ($h.services.PSObject.Properties | ForEach-Object { "$($_.Name) $($_.Value.status)" }) -join ', '
+            ''').trim()
+        }
+        stage('Robot report') {
+            powershell '.\\run.ps1 combine'
+            robot outputPath: 'results/all', passThreshold: 100.0, unstableThreshold: 0.0,
+                  outputFileName: 'output.xml', logFileName: 'log.html', reportFileName: 'report.html'
+        }
+        if (rc != 0) {
+            error "Unhealthy: ${currentBuild.description}"
+        }
+    } finally {
+        stage('Cleanup') {
+            if (params.STOP_DOCKER != false) {
+                powershell '.\\run.ps1 down'
+            } else {
+                echo 'STOP_DOCKER is off: the stack stays up for the next run'
+            }
+        }
+    }
 }
 
 return this

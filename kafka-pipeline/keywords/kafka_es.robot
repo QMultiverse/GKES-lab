@@ -12,9 +12,15 @@ ${ES_PORT}          9200
 
 *** Keywords ***
 Setup Kafka ES Pipeline
-    [Documentation]    Setup connections to Kafka and Elasticsearch
+    [Documentation]    Setup connections to Kafka and Elasticsearch.
+    ...                With "--skip es" (Elasticsearch failed its health check) the tests tagged es are skipped,
+    ...                so only Kafka is connected: the Kafka-only tests still run.
     Connect To Kafka    ${KAFKA_HOST}
-    Connect To Elasticsearch    ${ES_HOST}    ${ES_PORT}
+    IF    'es' not in $OPTIONS.skip
+        Connect To Elasticsearch    ${ES_HOST}    ${ES_PORT}
+    ELSE
+        Log    Elasticsearch skipped (--skip es): not connected
+    END
 
 Teardown Kafka ES Pipeline
     [Documentation]    Cleanup connections
