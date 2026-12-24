@@ -1,0 +1,10 @@
+// Jenkins pipeline: all four Robot suites in one build, one after the other: gRPC, Kafka, Elasticsearch,
+// end to end. Docker starts once and stops at the end. Each suite's results go to its own Xray Test Set, as
+// its own Test Execution in the TEST_PLAN Test Plan; Jenkins shows one combined Robot report.
+// The stages are in jenkins/lab-pipeline.groovy; job setup is in jenkins/README.md.
+
+node('lab-windows') {
+    checkout scm
+    def lab = load 'jenkins/lab-pipeline.groovy'
+    lab.run(suites: ['grpc', 'kafka', 'es', 'e2e'], usesDocker: true)
+}
