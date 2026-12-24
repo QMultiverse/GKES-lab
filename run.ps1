@@ -14,7 +14,7 @@
                              Docker groups the suite needs are started for you.
   combine                    merge the suites' last results into results\all (report.html, log.html)
   health                     run the healthcheck tests of grpc, es and kafka; writes results\healthcheck.json
-                             (used by the lab-healthcheck job; the other jobs skip tests of unhealthy services)
+                             (lab-healthcheck job; $env:SIMULATE_UNHEALTHY = "grpc" etc. fakes an outage)
   xray-preview <suite>       show what Jenkins would publish to Xray for a suite's last results
                              (written to results\<suite>\xray-preview.json; nothing is uploaded)
   xray-tags <suite>          add the tests' Xray keys (e.g. SCRUM-20) as tags in the suite's .robot file
@@ -185,7 +185,13 @@ function Get-RobotTotals([string] $Output) {
 }
 
 function Invoke-HealthCheck {
-    $baseArgs = @("--include", "healthcheck") + $RobotArgs
+    # SIMULATE_UNHEALTHY (lab-healthcheck parameter): that service's health check test fails, to test the pipelines
+    $simulated = if ($env:SIMULATE_UNHEALTHY) { $env:SIMULATE_UNHEALTHY.Trim().ToLower() } else { "none" }
+    if ($simulated -notin @("none", "grpc", "es", "kafka")) {
+        throw "SIMULATE_UNHEALTHY is '$simulated': use none, grpc, es or kafka."
+    }
+    if ($simulated -ne "none") { Write-Host "Simulating a $simulated outage (SIMULATE_UNHEALTHY)" -ForegroundColor Yellow }
+    $baseArgs = @("--include", "healthcheck", "--variable", "SIMULATE_UNHEALTHY:$simulated") + $RobotArgs
     $services = [ordered]@{}
     foreach ($suite in @("grpc", "es", "kafka")) {
         # Each service on its own: Kafka's health check (tagged kafka only) runs with "--skip es", so it needs
@@ -211,9 +217,10 @@ function Invoke-HealthCheck {
         Write-Host ("{0,-6} {1}{2}" -f $suite, $services[$suite].status, $(if ($problem) { "  ($problem)" } else { "" })) -ForegroundColor $colour
     }
     $status = [ordered]@{
-        time     = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        build    = $env:BUILD_URL
-        services = $services
+        time      = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        build     = $env:BUILD_URL
+        simulated = $simulated
+        services  = $services
     }
     $file = Join-Path $Results "healthcheck.json"
     # UTF-8 without a byte order mark, so any JSON reader can load it

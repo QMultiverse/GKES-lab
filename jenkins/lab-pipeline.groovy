@@ -178,14 +178,14 @@ def healthStatus() {
     powershell 'Remove-Item -Recurse -Force health-status -ErrorAction SilentlyContinue; exit 0'
     copyArtifacts(projectName: job, selector: lastCompleted(), filter: 'results/healthcheck.json',
                   target: 'health-status', flatten: true, optional: true)
-    // "none", or "<age in minutes>|<unhealthy services, comma separated>|<healthcheck build URL>"
+    // "none", or "<age in minutes>|<unhealthy services, comma separated>|<healthcheck build URL>|<simulated>"
     String status = powershell(returnStdout: true, script: '''
         $f = "health-status\\healthcheck.json"
         if (-not (Test-Path $f)) { "none"; exit 0 }
         $h = Get-Content $f -Raw | ConvertFrom-Json
         $age = [int][math]::Floor(((Get-Date).ToUniversalTime() - ([datetime]$h.time).ToUniversalTime()).TotalMinutes)
         $bad = @($h.services.PSObject.Properties | Where-Object { $_.Value.status -ne 'PASS' } | ForEach-Object { $_.Name })
-        "$age|$($bad -join ',')|$($h.build)"
+        "$age|$($bad -join ',')|$($h.build)|$($h.simulated)"
     ''').trim()
 
     if (status == 'none') {
@@ -200,7 +200,9 @@ def healthStatus() {
             unhealthy.add(service.trim())
         }
     }
-    String source = "${job}, ${age} min ago (${parts[2]})"
+    String simulated = parts.length > 3 ? parts[3].trim() : ''
+    String source = "${job}, ${age} min ago (${parts[2]})" +
+        (simulated && simulated != 'none' ? ", simulated ${simulated} outage" : '')
     if (age > maxAge) {
         echo "The last ${job} result is ${age} min old (more than ${maxAge}): every test runs"
         return [unhealthy: [], note: '']
@@ -231,11 +233,20 @@ def healthcheck() {
             '''
         }
         stage('Health check') {
-            rc = powershell(returnStatus: true, script: '.\\run.ps1 health')
+            // SIMULATE_UNHEALTHY (Choice parameter none/grpc/es/kafka): that service's health check fails on purpose
+            String simulate = params.SIMULATE_UNHEALTHY?.trim() ?: 'none'
+            if (simulate != 'none') {
+                currentBuild.displayName = "#${currentBuild.number} simulated ${simulate} outage"
+            }
+            withEnv(["SIMULATE_UNHEALTHY=${simulate}"]) {
+                rc = powershell(returnStatus: true, script: '.\\run.ps1 health')
+            }
             archiveArtifacts artifacts: 'results/healthcheck.json', allowEmptyArchive: false
             currentBuild.description = powershell(returnStdout: true, script: '''
                 $h = Get-Content results\\healthcheck.json -Raw | ConvertFrom-Json
-                ($h.services.PSObject.Properties | ForEach-Object { "$($_.Name) $($_.Value.status)" }) -join ', '
+                $d = ($h.services.PSObject.Properties | ForEach-Object { "$($_.Name) $($_.Value.status)" }) -join ', '
+                if ($h.simulated -and $h.simulated -ne 'none') { $d += " (simulated $($h.simulated) outage)" }
+                $d
             ''').trim()
         }
         stage('Robot report') {

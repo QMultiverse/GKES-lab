@@ -7,6 +7,8 @@ Resource         ../keywords/kafka_es.robot
 Library          Collections
 
 *** Variables ***
+# A simulated outage, from lab-healthcheck's SIMULATE_UNHEALTHY parameter (none, grpc, es or kafka)
+${SIMULATE_UNHEALTHY}    none
 ${EMPLOYEE_TOPIC}    employee-events
 ${LOGS_TOPIC}        system-logs
 ${ACTIONS_TOPIC}     user-actions
@@ -15,6 +17,7 @@ ${ACTIONS_TOPIC}     user-actions
 TC001: Verify Kafka Connection
     [Documentation]    Verify successful connection to Kafka cluster
     [Tags]    smoke    connection    SCRUM-56    healthcheck    kafka
+    IF    $SIMULATE_UNHEALTHY == 'kafka'    Fail    Simulated kafka outage (SIMULATE_UNHEALTHY=kafka)
     
     ${topics}=    List Topics
     Log    Available topics: ${topics}

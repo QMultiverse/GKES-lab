@@ -6,10 +6,15 @@ Suite Teardown   Teardown GRPC Connection
 Resource         ../keywords/grpc.robot
 Library          Collections
 
+*** Variables ***
+# A simulated outage, from lab-healthcheck's SIMULATE_UNHEALTHY parameter (none, grpc, es or kafka)
+${SIMULATE_UNHEALTHY}    none
+
 *** Test Cases ***
 TC001: Verify GRPC Server Connection
     [Documentation]    Verify that we can successfully connect to gRPC server
     [Tags]    SCRUM-20    smoke    connection    healthcheck    grpc
+    IF    $SIMULATE_UNHEALTHY == 'grpc'    Fail    Simulated grpc outage (SIMULATE_UNHEALTHY=grpc)
     
     ${count}=    Get Employee Count
     Should Be True    ${count} >= 5    msg=Expected at least 5 employees

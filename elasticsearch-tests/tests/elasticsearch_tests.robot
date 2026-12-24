@@ -8,6 +8,8 @@ Resource         ../keywords/es.robot
 Library          Collections
 
 *** Variables ***
+# A simulated outage, from lab-healthcheck's SIMULATE_UNHEALTHY parameter (none, grpc, es or kafka)
+${SIMULATE_UNHEALTHY}    none
 ${TEST_INDEX}              test-employee-index
 ${CSV_FILE}                ${CURDIR}/../resources/sample_employees.csv
 @{EXPECTED_COLUMNS}        name    age    email    department    salary
@@ -16,6 +18,7 @@ ${CSV_FILE}                ${CURDIR}/../resources/sample_employees.csv
 TC001: Verify Elasticsearch Connection
     [Documentation]    Verify that we can successfully connect to Elasticsearch
     [Tags]    smoke    connection    SCRUM-42    healthcheck    es
+    IF    $SIMULATE_UNHEALTHY == 'es'    Fail    Simulated es outage (SIMULATE_UNHEALTHY=es)
     
     # Index Exists calls the cluster, so it proves the connection even on a fresh Elasticsearch
     ${exists}=    Index Exists    ${TEST_INDEX}

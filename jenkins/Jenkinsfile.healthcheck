@@ -1,0 +1,10 @@
+// Jenkins pipeline: the health check of the lab's services (gRPC, Elasticsearch, Kafka), meant to run every
+// 10 minutes. It runs the tests tagged healthcheck and archives results/healthcheck.json; the other jobs read
+// the last one and skip the tests of unhealthy services. Nothing is published to Xray.
+// The stages are in jenkins/lab-pipeline.groovy; job setup is in jenkins/README.md.
+
+node('lab-windows') {
+    checkout scm
+    def lab = load 'jenkins/lab-pipeline.groovy'
+    lab.healthcheck()
+}

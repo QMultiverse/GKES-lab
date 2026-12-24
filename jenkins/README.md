@@ -123,6 +123,8 @@ The parameters are configured here in Jenkins, not in the pipeline script: `lab-
 - **Permission to Copy Artifact**: ticked, projects `lab-*`, so the suite jobs may read its result
 - Parameter **`STOP_DOCKER` unticked**, so the stack stays up between runs (the suite jobs' Cleanup still stops
   it; the next health check starts it again). `LAB_ENVIRONMENT`, `TEST_PLAN` and `PUBLISH_TO_XRAY` are not used.
+- Choice parameter **`SIMULATE_UNHEALTHY`**, choices `none` (first, so it is the default), `grpc`, `es`, `kafka`:
+  see [Testing with a simulated outage](#testing-with-a-simulated-outage).
 
 ## Parameters
 
@@ -170,6 +172,14 @@ alone (not Elasticsearch and Logstash). Tag new tests the same way.
 - **Xray**: skipped tests are left out of the import; a suite whose tests were all skipped publishes nothing,
   and the build description says "skipped, nothing published".
 - Locally: `.\run.ps1 health`, or skip services by hand, e.g. `.\run.ps1 test kafka --skip es`.
+
+### Testing with a simulated outage
+Run `lab-healthcheck` with **Build with Parameters → `SIMULATE_UNHEALTHY` = `grpc`** (or `es`, `kafka`): that
+service's TC001 fails with "Simulated grpc outage", the build is red and named "simulated grpc outage", and
+`healthcheck.json` records it. Then run a suite job within 20 minutes: its Health status stage reports the
+simulated outage and the tests tagged with that service are skipped. It only affects `lab-healthcheck`: the suite
+jobs' own TC001 never fails because of it. The next scheduled run uses the default `none`, which ends the
+outage. Locally: `$env:SIMULATE_UNHEALTHY = "grpc"; .\run.ps1 health`.
 - `run.ps1`'s suites table lists the services every test of a suite is tagged with; keep it in step with the
   tests' tags.
 
