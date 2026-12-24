@@ -15,7 +15,7 @@ ${CSV_FILE}                ${CURDIR}/../resources/sample_employees.csv
 *** Test Cases ***
 TC001: Verify Elasticsearch Connection
     [Documentation]    Verify that we can successfully connect to Elasticsearch
-    [Tags]    smoke    connection
+    [Tags]    smoke    connection    SCRUM-42
     
     # Index Exists calls the cluster, so it proves the connection even on a fresh Elasticsearch
     ${exists}=    Index Exists    ${TEST_INDEX}
@@ -24,7 +24,7 @@ TC001: Verify Elasticsearch Connection
 
 TC002: Ingest Sample Data Using DataFrame
     [Documentation]    Create sample DataFrame and ingest into Elasticsearch
-    [Tags]    ingestion    dataframe
+    [Tags]    ingestion    dataframe    SCRUM-43
     
     # Cleanup any existing test data
     Cleanup Test Index    ${TEST_INDEX}
@@ -40,7 +40,7 @@ TC002: Ingest Sample Data Using DataFrame
 
 TC003: Ingest Data From CSV File
     [Documentation]    Load employee data from CSV and ingest into Elasticsearch
-    [Tags]    ingestion    csv
+    [Tags]    ingestion    csv    SCRUM-44
     
     # Cleanup and setup
     Cleanup Test Index    ${TEST_INDEX}
@@ -56,7 +56,7 @@ TC003: Ingest Data From CSV File
 
 TC004: Retrieve All Records And Validate Structure
     [Documentation]    Retrieve all records from index and verify DataFrame structure
-    [Tags]    retrieval    validation
+    [Tags]    retrieval    validation    SCRUM-45
     [Setup]    Run Keywords
     ...    Cleanup Test Index    ${TEST_INDEX}
     ...    AND    Create Test Index With Sample Data    ${TEST_INDEX}
@@ -76,7 +76,7 @@ TC004: Retrieve All Records And Validate Structure
 
 TC005: Query Records By Department
     [Documentation]    Search for employees in Engineering department
-    [Tags]    query    search
+    [Tags]    query    search    SCRUM-46
     [Setup]    Run Keywords
     ...    Cleanup Test Index    ${TEST_INDEX}
     ...    AND    Ingest CSV Data Into Index    ${CSV_FILE}    ${TEST_INDEX}
@@ -100,7 +100,7 @@ TC005: Query Records By Department
 
 TC006: Verify Data Integrity After Retrieval
     [Documentation]    Ensure data retrieved matches data ingested
-    [Tags]    validation    integrity
+    [Tags]    validation    integrity    SCRUM-47
     [Setup]    Run Keywords
     ...    Cleanup Test Index    ${TEST_INDEX}
     ...    AND    Ingest CSV Data Into Index    ${CSV_FILE}    ${TEST_INDEX}
@@ -130,7 +130,7 @@ TC006: Verify Data Integrity After Retrieval
 
 TC007: Verify DataFrame Column Values
     [Documentation]    Test retrieving specific column values from DataFrame
-    [Tags]    dataframe    columns
+    [Tags]    dataframe    columns    SCRUM-48
     [Setup]    Run Keywords
     ...    Cleanup Test Index    ${TEST_INDEX}
     ...    AND    Create Test Index With Sample Data    ${TEST_INDEX}
@@ -153,7 +153,7 @@ TC007: Verify DataFrame Column Values
 
 TC008: Test Index Existence Check
     [Documentation]    Verify index existence checking functionality
-    [Tags]    utility    validation
+    [Tags]    utility    validation    SCRUM-49
     
     # Test with existing index
     Cleanup Test Index    ${TEST_INDEX}
@@ -169,7 +169,7 @@ TC008: Test Index Existence Check
 
 TC009: Comprehensive End-to-End Test
     [Documentation]    Complete workflow: cleanup, ingest, retrieve, query, validate
-    [Tags]    e2e    comprehensive
+    [Tags]    e2e    comprehensive    SCRUM-50
     
     # Step 1: Cleanup
     Log    Step 1: Cleaning up test index
@@ -204,7 +204,7 @@ TC009: Comprehensive End-to-End Test
 
 TC010: Performance Test - Multiple Ingestions
     [Documentation]    Test multiple data ingestions and retrievals
-    [Tags]    performance    stress
+    [Tags]    performance    stress    SCRUM-51
     
     Cleanup Test Index    ${TEST_INDEX}
     
