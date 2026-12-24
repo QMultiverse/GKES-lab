@@ -22,20 +22,46 @@ machine `xray_publisher publish` refuses to upload; use `.\run.ps1 xray-preview 
 
 ## One-time setup
 
-### 1. Jenkins on this Windows machine
-The suites need Docker Desktop, Python 3.13 and `localhost` access to the containers, so the build runs on
-this Windows machine.
+### 1. The Jenkins controller, in Docker
+The controller (web UI, jobs, history, credentials) runs from `jenkins/docker-compose.yml`, on port **8090**:
 
-1. Install Java 21 (e.g. Eclipse Temurin) and Jenkins LTS for Windows (jenkins.io/download).
-2. **Run Jenkins as your own Windows user**, not *Local System*: in the installer choose "Run service as
-   local or domain user". The service then sees Docker Desktop and your Python install.
-3. Open http://localhost:8080, unlock it, install the suggested plugins, then also install:
-   **Robot Framework** (Manage Jenkins → Plugins).
-4. Manage Jenkins → Nodes → Built-In Node → Configure: set **Labels** to `lab-windows` and
-   **Number of executors** to `1`. One executor keeps the suites from running at the same time: they share
-   the Docker containers and the gRPC port.
+```powershell
+docker compose -f jenkins/docker-compose.yml up -d
+```
 
-### 2. Xray credentials
+Its data is kept in the Docker volume `jenkins_home`, so stopping, recreating or upgrading the container keeps
+everything. It is a separate compose project from the lab's stack, so `.\run.ps1 down` and `.\run.ps1 clean`
+never touch it. The compose file also lets Jenkins show Robot's `report.html` and `log.html`.
+
+1. Open http://localhost:8090. Unlock it with the password from
+   `docker exec lab-jenkins cat /var/jenkins_home/secrets/initialAdminPassword`.
+2. Install the suggested plugins, create your admin user, and keep `http://localhost:8090/` as the Jenkins URL.
+3. Manage Jenkins → Plugins → Available: install **Robot Framework**.
+4. Manage Jenkins → Nodes → Built-In Node → Configure: set **Number of executors** to `0`, so no build runs
+   inside the Linux container.
+
+### 2. This PC as the build agent
+The suites need Docker Desktop, Python 3.13 and `localhost` access to the lab's containers, so they run on this
+Windows PC, as a Jenkins agent that runs as your own user.
+
+1. Manage Jenkins → Nodes → **New Node**: name `lab-windows`, **Permanent Agent**.
+   - Number of executors: **1** (the suites share the Docker containers and the gRPC port, so one at a time)
+   - Remote root directory: `C:\jenkins-agent`
+   - Labels: **`lab-windows`**
+   - Usage: *Only build jobs with label expressions matching this node*
+   - Launch method: **Launch agent by connecting it to the controller** (WebSocket is chosen by the
+     `-webSocket` flag in the agent command below; recent Jenkins versions have no checkbox for it)
+2. Save, open the node, and copy the agent's **secret** from the command it shows.
+3. On this PC, start the agent (Java 21, from any folder):
+   ```powershell
+   New-Item -ItemType Directory -Force C:\jenkins-agent | Out-Null
+   Invoke-WebRequest http://localhost:8090/jnlpJars/agent.jar -OutFile C:\jenkins-agent\agent.jar
+   & "C:\Program Files\Eclipse Adoptium\jdk-21.0.13.10002-hotspot\bin\java.exe" -jar C:\jenkins-agent\agent.jar `
+       -url http://localhost:8090/ -name lab-windows -webSocket -workDir C:\jenkins-agent -secret <secret>
+   ```
+   The node shows as connected while this runs. Builds only start while the agent is connected.
+
+### 3. Xray credentials
 Manage Jenkins → Credentials → System → Global → **Add credentials**:
 - Kind: **Username with password**
 - Username: the Xray API key's **Client ID**; Password: its **Client Secret**
@@ -46,20 +72,13 @@ Optional global environment variables (Manage Jenkins → System → Global prop
 - `JIRA_BASE_URL` = `https://<your-site>.atlassian.net`, to print links to the Test Execution
 - `XRAY_BASE_URL`, only if your Xray uses a regional host
 
-### 3. Let Jenkins show the Robot reports
-Jenkins blocks the JavaScript in Robot's `report.html`. For this lab, run this in Manage Jenkins → Script
-Console (it lasts until Jenkins restarts):
-```groovy
-System.setProperty("hudson.model.DirectoryBrowserSupport.CSP", "sandbox allow-scripts; default-src 'none'; img-src 'self' data: ; style-src 'self' 'unsafe-inline' data: ; script-src 'self' 'unsafe-inline' 'unsafe-eval' ;")
-```
-
 ### 4. The repository
-Jenkins checks the code out from git, so this folder must be a git repository that Jenkins can reach
-(e.g. on GitHub). Keep `results/`, `.venv/` and any credentials out of it.
+The jobs check the code out from GitHub: https://github.com/QMultiverse/GKES-lab (public, so no
+credentials are needed).
 
 ### 5. The four jobs
 For each row of the table: New Item → name → **Pipeline** → Pipeline section: **Pipeline script from SCM**,
-Git, the repository URL (and credentials if private), branch `*/main`, **Script Path** as in the table.
+Git, `https://github.com/QMultiverse/GKES-lab.git` (no credentials), branch `*/main`, **Script Path** as in the table.
 
 Build each job once with **Build Now**. The first build also registers the parameters (`TEST_PLAN`,
 `TEST_ENVIRONMENT`, `PUBLISH_TO_XRAY`, `STOP_DOCKER`); later builds offer **Build with Parameters**.

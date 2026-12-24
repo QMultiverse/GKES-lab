@@ -1,0 +1,42 @@
+# Jenkins controller for the lab: web UI, jobs, build history, plugins and credentials.
+# The builds themselves run on this Windows PC as a Jenkins agent (label lab-windows): see jenkins/README.md.
+#
+#   docker compose -f jenkins/docker-compose.yml up -d      start (or recreate after a change)
+#   docker compose -f jenkins/docker-compose.yml down       stop and remove the container: data is kept
+#   docker compose -f jenkins/docker-compose.yml pull       fetch a newer LTS image, then "up -d" to upgrade
+#
+# All Jenkins data lives in the named volume "jenkins_home", not in the container, so it survives stopping,
+# recreating and upgrading the container. Only "docker volume rm jenkins_home" or "down -v" deletes it.
+# This is a separate compose project (lab-jenkins) on purpose: ".\run.ps1 down/clean" for the lab's stack,
+# which every pipeline runs in its Cleanup stage, never touches Jenkins or its data.
+
+name: lab-jenkins
+
+services:
+  jenkins:
+    image: jenkins/jenkins:lts-jdk21
+    container_name: lab-jenkins
+    restart: unless-stopped          # back by itself after a reboot or a Docker Desktop restart
+    ports:
+      # Web UI and agent connections (the Windows agent connects over WebSocket on this same port).
+      # 8090 on this PC, because 8080 is used by another project's container.
+      # 127.0.0.1: reachable only from this PC, not from other devices on the network.
+      - "127.0.0.1:8090:8080"
+    environment:
+      # -Xmx: memory for Jenkins itself; the lab's containers need the rest.
+      # CSP: lets Jenkins show Robot Framework's report.html and log.html, which need JavaScript.
+      JAVA_OPTS: >-
+        -Xmx1g
+        -Dhudson.model.DirectoryBrowserSupport.CSP="sandbox allow-scripts; default-src 'none'; img-src 'self' data: ; style-src 'self' 'unsafe-inline' data: ; script-src 'self' 'unsafe-inline' 'unsafe-eval' ;"
+    volumes:
+      - jenkins_home:/var/jenkins_home
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs -o /dev/null http://localhost:8080/login"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+volumes:
+  jenkins_home:
+    name: jenkins_home               # fixed name, so backups and checks can refer to it directly
