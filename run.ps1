@@ -315,7 +315,8 @@ switch ($Command) {
         }
     }
     "xray-preview" { Assert-Venv; Show-XrayPreview $Target }
-    "combine" { Assert-Venv; Merge-Results; Write-Host "Report: results\all\report.html" }
+    # exit 0: rebot leaves the number of failed tests as the exit code, which Jenkins would take as a failed step
+    "combine" { Assert-Venv; Merge-Results; Write-Host "Report: results\all\report.html"; exit 0 }
     "health" { Assert-Venv; exit (Invoke-HealthCheck) }
     "xray-tags" { Assert-Venv; Add-XrayTags $Target }
     "xray-create" { Assert-Venv; New-XrayTests $Target }
