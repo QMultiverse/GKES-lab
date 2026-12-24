@@ -14,6 +14,8 @@
                              Docker groups the suite needs are started for you.
   xray-preview <suite>       show what Jenkins would publish to Xray for a suite's last results
                              (written to results\<suite>\xray-preview.json; nothing is uploaded)
+  xray-tags <suite>          add the tests' Xray keys (e.g. SCRUM-20) as tags in the suite's .robot file
+                             (reads Xray only; review with git diff, then commit)
                              Only the Jenkins pipelines publish to Xray: see jenkins\README.md
 #>
 param(
@@ -119,9 +121,9 @@ function Invoke-Suite([string] $Suite) {
     }
 }
 
-# --- Xray preview ------------------------------------------------------------------------------
-# Results are published to Xray only by the Jenkins pipelines (jenkins/). Locally you can only preview
-# what a pipeline would send: the tests, their steps and the results, written to results\<suite>\xray-preview.json.
+# --- Xray preview and tags ---------------------------------------------------------------------
+# Results are published to Xray only by the Jenkins pipelines (jenkins/). Locally you can preview what a
+# pipeline would send (written to results\<suite>\xray-preview.json), and add the tests' Xray keys as tags.
 
 function Show-XrayPreview([string] $Suite) {
     if ($Suite -notin @("grpc", "es", "kafka", "e2e")) { throw "Say which suite: grpc, es, kafka or e2e." }
@@ -129,6 +131,13 @@ function Show-XrayPreview([string] $Suite) {
     & $Py -m xray_publisher publish --suite $Suite --project $project --plan "(preview)" `
         --dry-run (Join-Path $Results "$Suite\xray-preview.json") | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Preview failed" }
+}
+
+function Add-XrayTags([string] $Suite) {
+    if ($Suite -notin @("grpc", "es", "kafka", "e2e")) { throw "Say which suite: grpc, es, kafka or e2e." }
+    $project = if ($env:XRAY_PROJECT_KEY) { $env:XRAY_PROJECT_KEY } else { "SCRUM" }
+    & $Py -m xray_publisher tags --suite $Suite --project $project | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Adding the Xray key tags failed" }
 }
 
 switch ($Command) {
@@ -183,5 +192,6 @@ switch ($Command) {
         }
     }
     "xray-preview" { Assert-Venv; Show-XrayPreview $Target }
-    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 18) | Select-Object -Skip 1 -First 16 }
+    "xray-tags" { Assert-Venv; Add-XrayTags $Target }
+    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 20) | Select-Object -Skip 1 -First 18 }
 }

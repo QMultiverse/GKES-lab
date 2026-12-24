@@ -9,7 +9,7 @@ Library          Collections
 *** Test Cases ***
 TC001: Verify GRPC Server Connection
     [Documentation]    Verify that we can successfully connect to gRPC server
-    [Tags]    smoke    connection
+    [Tags]    SCRUM-20    smoke    connection
     
     ${count}=    Get Employee Count
     Should Be True    ${count} >= 5    msg=Expected at least 5 employees
@@ -17,7 +17,7 @@ TC001: Verify GRPC Server Connection
 
 TC002: Get Employee By ID
     [Documentation]    Retrieve a specific employee by ID and verify data
-    [Tags]    retrieval    smoke
+    [Tags]    SCRUM-21    retrieval    smoke
     
     ${employee}=    Get Employee By ID    1
     
@@ -30,7 +30,7 @@ TC002: Get Employee By ID
 
 TC003: Get All Employees
     [Documentation]    Retrieve all employees and validate response
-    [Tags]    retrieval    list
+    [Tags]    SCRUM-22    retrieval    list
     
     ${employees}=    Get All Employees
     
@@ -50,7 +50,7 @@ TC003: Get All Employees
 
 TC004: Create New Employee
     [Documentation]    Create a new employee via gRPC and verify creation
-    [Tags]    creation    modification
+    [Tags]    SCRUM-23    creation    modification
     
     # Get initial count
     ${initial_count}=    Get Employee Count
@@ -75,7 +75,7 @@ TC004: Create New Employee
 
 TC005: Update Employee
     [Documentation]    Update an existing employee and verify changes
-    [Tags]    modification    update
+    [Tags]    SCRUM-24    modification    update
     
     # Get original employee
     ${original}=    Get Employee By ID    2
@@ -98,7 +98,7 @@ TC005: Update Employee
 
 TC006: Delete Employee
     [Documentation]    Delete an employee and verify deletion
-    [Tags]    deletion    modification
+    [Tags]    SCRUM-25    deletion    modification
     
     # Create a test employee to delete
     ${test_emp}=    Create Test Employee    Delete Me
@@ -122,7 +122,7 @@ TC006: Delete Employee
 
 TC007: Search By Department
     [Documentation]    Search for employees in a specific department
-    [Tags]    search    query
+    [Tags]    SCRUM-26    search    query
     
     # Search for Engineering employees
     ${eng_employees}=    Search Employees By Department    Engineering
@@ -138,7 +138,7 @@ TC007: Search By Department
 
 TC008: Search Multiple Departments
     [Documentation]    Search employees across different departments
-    [Tags]    search    query
+    [Tags]    SCRUM-27    search    query
     
     # Search each department
     ${eng_emps}=    Search Employees By Department    Engineering
@@ -158,7 +158,7 @@ TC008: Search Multiple Departments
 
 TC009: Server Streaming
     [Documentation]    Test server streaming by retrieving all employees
-    [Tags]    streaming    advanced
+    [Tags]    SCRUM-28    streaming    advanced
     
     # Stream all employees
     ${streamed_employees}=    Stream All Employees
@@ -177,7 +177,7 @@ TC009: Server Streaming
 
 TC010: Employee Field Validation
     [Documentation]    Validate employee field types and values
-    [Tags]    validation    data-integrity
+    [Tags]    SCRUM-29    validation    data-integrity
     
     ${employee}=    Get Employee By ID    1
     
@@ -199,7 +199,7 @@ TC010: Employee Field Validation
 
 TC011: Handle Non-Existent Employee
     [Documentation]    Verify error handling for non-existent employee
-    [Tags]    error-handling    negative
+    [Tags]    SCRUM-30    error-handling    negative
     
     # Try to get employee with ID that doesn't exist
     Run Keyword And Expect Error    *NOT_FOUND*
@@ -209,7 +209,7 @@ TC011: Handle Non-Existent Employee
 
 TC012: Create Multiple Employees
     [Documentation]    Create multiple employees in sequence
-    [Tags]    creation    batch
+    [Tags]    SCRUM-31    creation    batch
     
     ${initial_count}=    Get Employee Count
     
@@ -231,7 +231,7 @@ TC012: Create Multiple Employees
 
 TC013: End-to-End CRUD Test
     [Documentation]    Complete CRUD operations workflow
-    [Tags]    e2e    crud
+    [Tags]    SCRUM-32    e2e    crud
     
     # CREATE
     Log    Step 1: Creating employee
@@ -273,7 +273,7 @@ TC013: End-to-End CRUD Test
 
 TC014: Verify Employee Data Integrity
     [Documentation]    Verify data consistency across operations
-    [Tags]    integrity    validation
+    [Tags]    SCRUM-33    integrity    validation
     
     # Get all employees
     ${all_employees}=    Get All Employees
@@ -299,7 +299,7 @@ TC014: Verify Employee Data Integrity
 
 TC015: Performance Test - Multiple Operations
     [Documentation]    Test multiple operations in quick succession
-    [Tags]    performance    stress
+    [Tags]    SCRUM-34    performance    stress
     
     # Perform multiple gets
     FOR    ${i}    IN RANGE    1    6

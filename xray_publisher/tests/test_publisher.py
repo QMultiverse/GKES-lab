@@ -5,6 +5,7 @@ Xray client records the calls, so nothing is sent anywhere.
     .venv\\Scripts\\python.exe -m unittest discover -s xray_publisher\\tests -t .
 """
 
+import base64
 import json
 import os
 import shutil
@@ -17,7 +18,8 @@ import robot
 
 from xray_publisher import __main__ as cli
 from xray_publisher.publisher import Publisher, build_import_payload, dry_run
-from xray_publisher.robot_results import read_output
+from xray_publisher.robot_results import identity_label, read_output
+from xray_publisher.robot_tags import add_key_tags, robot_tests
 
 SUITE = """\
 *** Test Cases ***
@@ -100,6 +102,12 @@ class ReadOutputTests(RobotFixture):
         self.assertEqual(self.tests[2].key_from_tags("SCRUM"), "SCRUM-42")
         self.assertIsNone(self.tests[0].key_from_tags("SCRUM"))
 
+    def test_definition_describes_the_test_not_the_run(self):
+        definition = self.tests[0].definition()
+        self.assertIn("Test:  Passing Test", definition)
+        self.assertIn("FOR    ${item}    IN    @{items}\n    Log    item ${item}", definition)
+        self.assertEqual(definition, read_output(self.output)[0].definition())
+
     def test_times_carry_a_utc_offset(self):
         self.assertIsNotNone(self.tests[0].start.utcoffset())
 
@@ -113,6 +121,7 @@ class FakeXray:
         self.test_plans = list(test_plans)
         self.calls = []
         self.next_id = 1000
+        self.created = []
 
     def _new(self):
         self.next_id += 1
@@ -129,15 +138,20 @@ class FakeXray:
     def find_test_plans(self, jql):
         return self.test_plans
 
-    def create_test(self, project, summary, description, labels, steps):
-        self.calls.append(("create_test", summary, labels, steps))
-        return self._new(), []
+    def create_test(self, project, summary, description, labels, test_type, definition):
+        self.calls.append(("create_test", summary, labels, test_type, definition))
+        new = self._new()
+        self.created.append(new["issueId"])
+        return new, []
 
     def set_test_type(self, issue_id, name):
         self.calls.append(("set_test_type", issue_id, name))
 
-    def replace_steps(self, issue_id, steps):
-        self.calls.append(("replace_steps", issue_id))
+    def remove_all_steps(self, issue_id):
+        self.calls.append(("remove_all_steps", issue_id))
+
+    def set_definition(self, issue_id, definition):
+        self.calls.append(("set_definition", issue_id))
 
     def create_test_set(self, project, name, ids, description=""):
         self.calls.append(("create_test_set", name, ids))
@@ -157,71 +171,167 @@ class FakeXray:
 
     def import_execution(self, payload):
         self.calls.append(("import_execution", payload))
-        return {"key": "SCRUM-999"}
+        self.imported = payload
+        return {"id": "999", "key": "SCRUM-999", "self": "https://example.atlassian.net/rest/api/2/issue/999"}
+
+    def find_test_runs(self, exec_issue_id):
+        ids = [t["issueId"] for t in self.existing] + self.created
+        return {i: f"run-{i}" for i in ids}
+
+    def add_evidence(self, run_id, filename, mime_type, data):
+        self.calls.append(("add_evidence", run_id, filename, mime_type, base64.b64decode(data)))
 
     def names(self):
         return [c[0] for c in self.calls]
 
 
+class FakeJira:
+    def __init__(self):
+        self.base_url = ""
+        self.attached = []
+
+    def attach(self, key, paths):
+        self.attached.append((key, [p.name for p in paths]))
+        return [p.name for p in paths]
+
+
 class PublisherTests(RobotFixture):
-    def tagged_test_in_xray(self, steps=None):
-        return {"issueId": "42", "testType": {"name": "Manual"},
-                "steps": steps if steps is not None else [s.definition() for s in self.tests[2].steps],
+    def tagged_test_in_xray(self, test_type="Robot", definition=None, steps=()):
+        return {"issueId": "42", "testType": {"name": test_type},
+                "unstructured": definition if definition is not None else self.tests[2].definition(),
+                "steps": list(steps),
                 "jira": {"key": "SCRUM-42", "summary": "Tagged Test", "labels": []}}
 
-    def test_first_run_creates_tests_set_plan_and_execution(self):
-        xray = FakeXray(existing=[self.tagged_test_in_xray()])
-        result = Publisher(xray, "SCRUM", log=lambda _: None).publish(
-            self.output, "Sample set", "Regression", "summary", "description", "jenkins")
+    def publish(self, xray, jira=None, environment=None):
+        return Publisher(xray, "SCRUM", log=lambda _: None, jira=jira).publish(
+            self.output, "Sample set", "Regression", "summary", "description", environment)
 
-        self.assertEqual(xray.names().count("create_test"), 2)  # the tagged test already exists
+    def test_first_run_creates_robot_tests_set_plan_and_execution(self):
+        xray = FakeXray(existing=[self.tagged_test_in_xray()])
+        result = self.publish(xray, environment="squad")
+
+        created = [c for c in xray.calls if c[0] == "create_test"]
+        self.assertEqual(len(created), 2)  # the tagged test already exists
+        self.assertTrue(all(c[3] == "Robot" for c in created))
+        self.assertIn("Test:  Passing Test", created[0][4])
         self.assertIn("create_test_set", xray.names())
         self.assertIn("create_test_plan", xray.names())
-        payload = xray.calls[-1][1]
+        payload = xray.imported
         self.assertEqual(payload["info"]["testPlanKey"], result["testPlan"])
-        self.assertEqual(payload["info"]["testEnvironments"], ["jenkins"])
+        self.assertEqual(payload["info"]["testEnvironments"], ["squad"])
         self.assertEqual(payload["tests"][2]["testKey"], "SCRUM-42")
-        self.assertEqual([s["status"] for s in payload["tests"][1]["steps"]], ["PASSED", "FAILED", "TODO"])
+        self.assertNotIn("steps", payload["tests"][1])
         self.assertEqual(result["testExecution"], "SCRUM-999")
+
+    def test_run_comment_lists_keywords_and_the_failure(self):
+        comment = build_import_payload("SCRUM", self.tests, ["A-1", "A-2", "A-3"], "s", "d")["tests"][1]["comment"]
+        self.assertTrue(comment.startswith("Robot Framework: FAIL"))
+        self.assertIn("PASS    Log    before", comment)
+        self.assertIn("FAIL    Should Be Equal    1    2    msg=numbers differ", comment)
+        self.assertIn("-> numbers differ", comment)
+        self.assertIn("NOT RUN Log    never reached", comment)
+
+    def test_each_run_gets_a_log_of_just_its_test(self):
+        xray = FakeXray(existing=[self.tagged_test_in_xray()])
+        self.publish(xray)
+        evidence = [c for c in xray.calls if c[0] == "add_evidence"]
+        self.assertEqual(len(evidence), 3)
+        tagged = next(c for c in evidence if c[1] == "run-42")
+        self.assertEqual(tagged[2], "SCRUM-42-robot-log.html")
+        self.assertEqual(tagged[3], "text/html")
+        html = tagged[4].decode("utf-8")
+        self.assertIn("Tagged Test", html)
+        self.assertNotIn("Failing Test", html)
+
+    def test_reports_are_attached_to_the_test_execution(self):
+        (self.dir / "report.html").write_text("report", encoding="utf-8")
+        (self.dir / "log.html").write_text("log", encoding="utf-8")
+        jira = FakeJira()
+        self.publish(FakeXray(existing=[self.tagged_test_in_xray()]), jira=jira)
+        self.assertEqual(jira.attached, [("SCRUM-999", ["report.html", "log.html", "output.xml"])])
+        self.assertEqual(jira.base_url, "https://example.atlassian.net")  # from the import response
 
     def test_later_runs_reuse_tests_set_and_plan(self):
         existing = [self.tagged_test_in_xray()]
         for i, test in enumerate(self.tests[:2]):
-            existing.append({"issueId": str(i), "testType": {"name": "Manual"},
-                             "steps": [s.definition() for s in test.steps],
+            existing.append({"issueId": str(i), "testType": {"name": "Robot"}, "steps": [],
+                             "unstructured": test.definition(),
                              "jira": {"key": f"SCRUM-{i}", "summary": test.name, "labels": [test.identity_label]}})
         test_set = {"issueId": "7", "jira": {"key": "SCRUM-7", "summary": "Sample set"}}
         plan = {"issueId": "8", "jira": {"key": "SCRUM-8", "summary": "Regression"}}
         xray = FakeXray(existing=existing, test_sets=[test_set], test_plans=[plan])
-        Publisher(xray, "SCRUM", log=lambda _: None).publish(self.output, "Sample set", "Regression", "s", "d")
+        result = self.publish(xray)
 
         names = xray.names()
-        for unwanted in ("create_test", "replace_steps", "set_test_type", "create_test_set", "create_test_plan"):
+        for unwanted in ("create_test", "set_definition", "set_test_type", "create_test_set", "create_test_plan"):
             self.assertNotIn(unwanted, names)
         self.assertIn("add_tests_to_test_set", names)
-        self.assertEqual(xray.calls[-1][1]["info"]["testPlanKey"], "SCRUM-8")
+        self.assertEqual(xray.imported["info"]["testPlanKey"], "SCRUM-8")
+        self.assertEqual([u["key"] for u in result["untagged"]], ["SCRUM-0", "SCRUM-1"])
 
-    def test_changed_keywords_rewrite_the_steps(self):
-        xray = FakeXray(existing=[self.tagged_test_in_xray(steps=[{"action": "old", "data": "", "result": ""}])])
-        Publisher(xray, "SCRUM", log=lambda _: None).publish(self.output, "Sample set", "Regression", "s", "d")
-        self.assertIn(("replace_steps", "42"), xray.calls)
+    def test_changed_test_updates_the_definition(self):
+        xray = FakeXray(existing=[self.tagged_test_in_xray(definition="old")])
+        self.publish(xray)
+        self.assertIn(("set_definition", "42"), xray.calls)
 
-    def test_generic_test_is_switched_to_manual(self):
-        generic = self.tagged_test_in_xray()
-        generic["testType"] = {"name": "Generic"}
-        xray = FakeXray(existing=[generic])
-        Publisher(xray, "SCRUM", log=lambda _: None).publish(self.output, "Sample set", "Regression", "s", "d")
-        self.assertIn(("set_test_type", "42", "Manual"), xray.calls)
+    def test_manual_test_is_converted_to_robot(self):
+        manual = self.tagged_test_in_xray(test_type="Manual", definition="", steps=[{"id": "s1"}])
+        xray = FakeXray(existing=[manual])
+        self.publish(xray)
+        calls = [c for c in xray.calls if c[1:2] == ("42",)]
+        self.assertEqual([c[0] for c in calls], ["remove_all_steps", "set_test_type", "set_definition"])
+        self.assertIn(("set_test_type", "42", "Robot"), xray.calls)
 
     def test_plan_with_a_similar_name_is_not_reused(self):
         similar = {"issueId": "8", "jira": {"key": "SCRUM-8", "summary": "Regression 2"}}
         xray = FakeXray(existing=[self.tagged_test_in_xray()], test_plans=[similar])
-        Publisher(xray, "SCRUM", log=lambda _: None).publish(self.output, "Sample set", "Regression", "s", "d")
+        self.publish(xray)
         self.assertIn("create_test_plan", xray.names())
 
     def test_tag_for_a_missing_test_is_an_error(self):
         with self.assertRaisesRegex(ValueError, "SCRUM-42"):
-            Publisher(FakeXray(), "SCRUM", log=lambda _: None).publish(self.output, "Set", "Plan", "s", "d")
+            self.publish(FakeXray())
+
+
+class TagFileTests(unittest.TestCase):
+    ROBOT = (
+        "*** Test Cases ***\r\n"
+        "First\r\n"
+        "    [Documentation]    Has tags\r\n"
+        "    [Tags]    smoke    api\r\n"
+        "    No Operation\r\n"
+        "\r\n"
+        "Second\r\n"
+        "    [Documentation]    No tags\r\n"
+        "    No Operation\r\n"
+        "\r\n"
+        "Third\r\n"
+        "    [Tags]    SCRUM-7\r\n"
+        "    No Operation\r\n"
+    )
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.file = self.dir / "my_tests.robot"
+        self.file.write_bytes(self.ROBOT.encode("utf-8"))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_lists_tests_with_their_identity_and_key(self):
+        tests = robot_tests(self.file, "SCRUM")
+        self.assertEqual([(n, k) for n, _, k in tests], [("First", None), ("Second", None), ("Third", "SCRUM-7")])
+        self.assertEqual(tests[0][1], identity_label("my_tests", "First"))
+
+    def test_key_tags_are_added_and_the_file_keeps_its_style(self):
+        changes = add_key_tags(self.file, {"First": "SCRUM-1", "Second": "SCRUM-2"})
+        self.assertEqual([(c.test, c.key) for c in changes], [("First", "SCRUM-1"), ("Second", "SCRUM-2")])
+        text = self.file.read_bytes().decode("utf-8")
+        self.assertIn("    [Tags]    SCRUM-1    smoke    api\r\n", text)
+        self.assertIn("    [Documentation]    No tags\r\n    [Tags]    SCRUM-2\r\n    No Operation", text)
+        self.assertNotIn("\r\r", text)
+        self.assertEqual(add_key_tags(self.file, {"First": "SCRUM-1"}), [])  # already there
+        self.assertEqual([k for _, _, k in robot_tests(self.file, "SCRUM")], ["SCRUM-1", "SCRUM-2", "SCRUM-7"])
 
 
 class CommandLineTests(RobotFixture):

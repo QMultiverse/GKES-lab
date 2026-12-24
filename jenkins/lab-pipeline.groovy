@@ -64,9 +64,13 @@ def run(Map cfg) {
                     echo 'PUBLISH_TO_XRAY is off: nothing published'
                     return
                 }
+                // Xray API key for the tests and results; Jira API token to attach the Robot reports
                 withCredentials([usernamePassword(credentialsId: 'xray-cloud-api',
                                                   usernameVariable: 'XRAY_CLIENT_ID',
-                                                  passwordVariable: 'XRAY_CLIENT_SECRET')]) {
+                                                  passwordVariable: 'XRAY_CLIENT_SECRET'),
+                                 usernamePassword(credentialsId: 'jira-api',
+                                                  usernameVariable: 'JIRA_USER',
+                                                  passwordVariable: 'JIRA_API_TOKEN')]) {
                     powershell '''
                         $publishArgs = @('--suite', $env:LAB_SUITE, '--project', $env:XRAY_PROJECT_KEY,
                                          '--plan', $env:TEST_PLAN,
@@ -77,9 +81,16 @@ def run(Map cfg) {
                         exit $LASTEXITCODE
                     '''
                 }
-                String key = powershell(returnStdout: true, script:
-                    '(Get-Content "results\\$env:LAB_SUITE\\xray-result.json" -Raw | ConvertFrom-Json).testExecution').trim()
-                currentBuild.description = "Xray: ${key} in plan '${env.TEST_PLAN}', environment ${env.LAB_ENVIRONMENT}"
+                // "<Test Execution key>|<number of tests without a key tag>"
+                String summary = powershell(returnStdout: true, script: '''
+                    $r = Get-Content "results\\$env:LAB_SUITE\\xray-result.json" -Raw | ConvertFrom-Json
+                    "$($r.testExecution)|$(@($r.untagged).Count)"
+                ''').trim()
+                String[] parts = summary.split('\\|')
+                String key = parts[0]
+                String untagged = parts.length > 1 ? parts[1] : '0'
+                currentBuild.description = "Xray: ${key} in plan '${env.TEST_PLAN}', environment ${env.LAB_ENVIRONMENT}" +
+                    (untagged != '0' ? "; ${untagged} tests without a key tag (see the Publish log)" : '')
                 archiveArtifacts artifacts: "${results}/xray-result.json", allowEmptyArchive: true
             }
         } finally {

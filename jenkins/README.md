@@ -12,10 +12,14 @@ Four pipelines, one per suite. Each runs its Robot suite and publishes the resul
 Every build: **Setup → Test → Robot report → Publish to Xray → Cleanup** (`jenkins/lab-pipeline.groovy`).
 
 In Xray, each build:
-- creates or updates the suite's tests as **Manual** tests whose steps are the Robot keywords
+- creates or updates the suite's tests as automated tests of type **Robot** (unstructured): the definition is
+  the Robot test (file, suite, name and its keywords), updated only when the test changes
 - adds them to the suite's **Test Set** (created on first use)
-- creates a **Test Execution** with a pass/fail per test and per step, inside the **Test Plan** named by the
-  `TEST_PLAN` parameter (default `Regression`: reused if it exists, created if not)
+- creates a **Test Execution** inside the **Test Plan** named by the `TEST_PLAN` parameter (default
+  `Regression`: reused if it exists, created if not), with the `LAB_ENVIRONMENT` as its Test Environment
+- gives each test run its status, a comment listing every keyword with PASS/FAIL (and the failure message), and
+  a Robot **log.html of just that test** as evidence
+- attaches the run's full **report.html, log.html and output.xml** to the Test Execution
 
 Failed tests make the build **UNSTABLE** and are still published. Only Jenkins publishes: on a developer
 machine `xray_publisher publish` refuses to upload; use `.\run.ps1 xray-preview <suite>` to see what would be sent.
@@ -61,16 +65,25 @@ Windows PC, as a Jenkins agent that runs as your own user.
    ```
    The node shows as connected while this runs. Builds only start while the agent is connected.
 
-### 3. Xray credentials
-Manage Jenkins → Credentials → System → Global → **Add credentials**:
-- Kind: **Username with password**
-- Username: the Xray API key's **Client ID**; Password: its **Client Secret**
-- ID: **`xray-cloud-api`**
+### 3. Xray and Jira credentials
+Manage Jenkins → Credentials → System → Global → **Add credentials**, twice, both **Username with password**:
+
+| ID | Username | Password | Used for |
+|---|---|---|---|
+| **`xray-cloud-api`** | the Xray API key's **Client ID** | its **Client Secret** | tests, Test Sets, Test Plans, results, evidence |
+| **`jira-api`** | your Jira login email | a Jira **API token** (id.atlassian.com → Security → API tokens) | attaching the Robot reports to the Test Execution: the Xray key cannot attach files to Jira issues |
+
+Both are required: the publish stops before sending anything if either is missing.
 
 Optional global environment variables (Manage Jenkins → System → Global properties):
 - `XRAY_PROJECT_KEY` (default `SCRUM`)
-- `JIRA_BASE_URL` = `https://<your-site>.atlassian.net`, to print links to the Test Execution
+- `JIRA_BASE_URL` = `https://<your-site>.atlassian.net`; not needed, the site is taken from Xray's answer
 - `XRAY_BASE_URL`, only if your Xray uses a regional host
+
+### Xray project setup
+- A test type named **`Robot`** of kind **Unstructured** (Xray project settings → Test Types)
+- The Test Environments used by `LAB_ENVIRONMENT` (`squad`, `SI`). Xray's results import does not create them;
+  they were registered once through the Xray API on a Test Execution kept for that purpose (SCRUM-37)
 
 ### 4. The repository
 The jobs check the code out from GitHub: https://github.com/QMultiverse/GKES-lab (public, so no
@@ -103,7 +116,19 @@ String parameter instead if you need free text.
 
 The build's name shows the environment (e.g. `#3 squad`), and its description the Xray Test Execution.
 
-## Linking a Robot test to a specific Xray test
-Tests are matched to their Xray Test by a label the publisher adds (`rf-<suite file>-<test name>-<hash>`), so
-renaming a Robot test creates a new Xray Test. To link a test to an existing Xray Test explicitly, tag it
-with the key, e.g. `[Tags]    SCRUM-25`.
+## Robot tests and their Xray keys
+Each Robot test carries its Xray key as a tag, so the link is visible in the `.robot` file and the report:
+
+```robotframework
+TC001: Verify GRPC Server Connection
+    [Tags]    SCRUM-20    smoke    connection
+```
+
+- A test with a key tag is published to that Xray Test, even after it is renamed. A key tag that is not an
+  Xray Test in the project fails the publish.
+- A new test without one is still published: the publisher finds or creates its Xray Test by a label it adds
+  (`rf-<suite file>-<test name>-<hash>`), and the Publish log and the build description list it with its key.
+  Add the tag by hand, or locally with `.\run.ps1 xray-tags <suite>` (reads Xray only, edits the suite's
+  `.robot` file), then review with `git diff` and commit. Until it has a tag, renaming the test creates a
+  new Xray Test.
+- The key tag is not copied into the Xray Test's labels; the other Robot tags are.

@@ -1,6 +1,6 @@
 """
-Small client for Xray Cloud: authentication, the GraphQL API (tests, test sets, test plans) and the
-Xray JSON results import. Query and mutation names follow the Xray Cloud GraphQL schema.
+Small client for Xray Cloud: authentication, the GraphQL API (tests, test sets, test plans, test run
+evidence) and the Xray JSON results import. Query and mutation names follow the Xray Cloud GraphQL schema.
 """
 
 import json
@@ -71,7 +71,7 @@ class XrayClient:
             query($jql: String, $limit: Int!, $start: Int) {
               getTests(jql: $jql, limit: $limit, start: $start) {
                 total
-                results { issueId testType { name } steps { id action data result }
+                results { issueId testType { name kind } unstructured steps { id }
                           jira(fields: ["key", "summary", "labels"]) }
               }
             }""", jql)
@@ -92,14 +92,15 @@ class XrayClient:
               }
             }""", jql)
 
-    def create_test(self, project_key, summary, description, labels, steps):
+    def create_test(self, project_key, summary, description, labels, test_type, definition):
+        """A test of an unstructured (automated) type, such as Robot, with definition as its text."""
         data = self.graphql("""
-            mutation($steps: [CreateStepInput], $jira: JSON!) {
-              createTest(testType: { name: "Manual" }, steps: $steps, jira: $jira) {
+            mutation($type: String, $definition: String, $jira: JSON!) {
+              createTest(testType: { name: $type }, unstructured: $definition, jira: $jira) {
                 test { issueId jira(fields: ["key"]) }
                 warnings
               }
-            }""", {"steps": steps, "jira": {"fields": {
+            }""", {"type": test_type, "definition": definition, "jira": {"fields": {
                 "summary": summary, "description": description,
                 "project": {"key": project_key}, "labels": labels}}})["createTest"]
         return data["test"], data.get("warnings") or []
@@ -110,13 +111,14 @@ class XrayClient:
               updateTestType(issueId: $issueId, testType: { name: $name }) { issueId }
             }""", {"issueId": issue_id, "name": name})
 
-    def replace_steps(self, issue_id, steps):
+    def remove_all_steps(self, issue_id):
         self.graphql("mutation($issueId: String!) { removeAllTestSteps(issueId: $issueId) }", {"issueId": issue_id})
-        for step in steps:
-            self.graphql("""
-                mutation($issueId: String!, $step: CreateStepInput!) {
-                  addTestStep(issueId: $issueId, step: $step) { id }
-                }""", {"issueId": issue_id, "step": step})
+
+    def set_definition(self, issue_id, definition):
+        self.graphql("""
+            mutation($issueId: String!, $definition: String!) {
+              updateUnstructuredTestDefinition(issueId: $issueId, unstructured: $definition) { issueId }
+            }""", {"issueId": issue_id, "definition": definition})
 
     def create_test_set(self, project_key, summary, test_issue_ids, description=""):
         data = self.graphql("""
@@ -146,10 +148,34 @@ class XrayClient:
               addTestsToTestPlan(issueId: $issueId, testIssueIds: $ids) { addedTests warning }
             }""", {"issueId": issue_id, "ids": test_issue_ids})["addTestsToTestPlan"]
 
+    # --- Test runs -------------------------------------------------------------------------------
+
+    def find_test_runs(self, test_execution_issue_id):
+        """The runs in a Test Execution, as {test issue id: run id}."""
+        runs, start = {}, 0
+        while True:
+            page = self.graphql("""
+                query($ids: [String], $limit: Int!, $start: Int) {
+                  getTestRuns(testExecIssueIds: $ids, limit: $limit, start: $start) {
+                    total results { id test { issueId } }
+                  }
+                }""", {"ids": [test_execution_issue_id], "limit": PAGE, "start": start})["getTestRuns"]
+            runs.update({r["test"]["issueId"]: r["id"] for r in page["results"]})
+            start += len(page["results"])
+            if not page["results"] or start >= page["total"]:
+                return runs
+
+    def add_evidence(self, test_run_id, filename, mime_type, data_base64):
+        self.graphql("""
+            mutation($id: String!, $evidence: [AttachmentDataInput]!) {
+              addEvidenceToTestRun(id: $id, evidence: $evidence) { addedEvidence warnings }
+            }""", {"id": test_run_id, "evidence": [{"filename": filename, "mimeType": mime_type, "data": data_base64}]})
+
     # --- Results import --------------------------------------------------------------------------
 
     def import_execution(self, payload):
-        """Xray JSON format: creates a Test Execution with the results. Returns {id, key, self}."""
+        """Xray JSON format: creates a Test Execution with the results. Returns {id, key, self}: self is the
+        issue's Jira REST URL, so it also tells which Jira site the project is on."""
         response = self.session.post(f"{self.base_url}/api/v2/import/execution", json=payload, timeout=self.timeout)
         if response.status_code != 200:
             raise XrayError(f"Xray results import failed (HTTP {response.status_code}): {response.text[:1000]}")

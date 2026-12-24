@@ -1,20 +1,41 @@
 """
 Publishes one Robot Framework run to Xray:
 
-1. find each Robot test's Xray Test: by a Jira key tag on the Robot test (e.g. SCRUM-25), else by its
-   identity label (rf-<suite file>-<test name>-<hash>); create it as a Manual test if there is none
-2. keep each Test's steps in line with the Robot keywords (rewritten only when they changed)
+1. find each Robot test's Xray Test: by its Jira key tag (e.g. SCRUM-25), else by its identity label
+   (rf-<suite file>-<test name>-<hash>); create it if there is none
+2. keep each Test an automated test of type Robot (unstructured), with the Robot test as its definition
+   (updated only when the test changed); tests of another type, such as Manual, are converted
 3. make sure the Tests are in the suite's Test Set (found by exact name, created if missing)
 4. make sure the Test Plan exists (found by exact name, created if missing) and contains the Tests
-5. import the results as a new Test Execution inside that Test Plan, with a status for every step
+5. import the results as a new Test Execution inside that Test Plan: each run's comment lists the
+   keywords with their status
+6. attach a log.html of just that test to each run (evidence), and the run's full report.html, log.html
+   and output.xml to the Test Execution
 """
 
+import base64
 import re
+import tempfile
 from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
 
+from .robot_logs import single_test_log
 from .robot_results import read_output
 
 CHUNK = 50  # issues per JQL "in (...)" clause
+TEST_TYPE = "Robot"  # an unstructured test type in the Xray project
+REPORT_FILES = ("report.html", "log.html", "output.xml")
+
+
+def run_comment(test):
+    """The test run's comment: the outcome, then each keyword with its status (Jira wiki markup)."""
+    outcome = f"Robot Framework: {'PASS' if test.status == 'PASSED' else 'FAIL' if test.status == 'FAILED' else 'SKIP'}"
+    lines = [outcome]
+    if test.message:
+        lines.append(test.message)
+    lines += ["{noformat}", test.keyword_report(), "{noformat}"]
+    return "\n".join(lines)
 
 
 def build_import_payload(project_key, tests, keys, summary, description, plan_key=None, environment=None):
@@ -38,8 +59,7 @@ def build_import_payload(project_key, tests, keys, summary, description, plan_ke
                 "start": _iso(test.start),
                 "finish": _iso(test.end),
                 "status": test.status,
-                "comment": test.message or f"Robot Framework: {test.suite_name} / {test.name}",
-                "steps": [{"status": r.status, "actualResult": r.actual_result} for r in test.step_results],
+                "comment": run_comment(test),
             }
             for test, key in zip(tests, keys)
         ],
@@ -48,12 +68,13 @@ def build_import_payload(project_key, tests, keys, summary, description, plan_ke
 
 def test_description(test):
     parts = [test.documentation.strip()] if test.documentation.strip() else []
-    parts.append(f"Automated Robot Framework test: {test.suite_name} / {test.name}")
-    parts.append("Managed by xray_publisher: steps are updated from the Robot keywords on every CI run.")
+    parts.append(f"Automated Robot Framework test: {test.suite_longname} / {test.name}")
+    parts.append("Managed by xray_publisher: the definition is updated from the Robot test on every CI run.")
     return "\n\n".join(parts)
 
 
 def test_labels(test, project_key):
+    """Identity label, robot-framework, and the Robot tags (spaces made Jira-safe); not the key tag."""
     labels = [test.identity_label, "robot-framework"]
     key = test.key_from_tags(project_key)
     for tag in test.tags:
@@ -65,13 +86,19 @@ def test_labels(test, project_key):
     return labels
 
 
+def evidence_name(key):
+    return f"{key}-robot-log.html"
+
+
 class Publisher:
-    def __init__(self, client, project_key, log=print):
+    def __init__(self, client, project_key, log=print, jira=None):
         self.client = client
         self.project = project_key
         self.log = log
+        self.jira = jira  # JiraClient for the report attachments; None skips them (unit tests)
 
     def publish(self, output_xml, test_set, plan, summary, description, environment=None):
+        output_xml = Path(output_xml)
         tests = read_output(output_xml)
         if not tests:
             raise ValueError(f"No tests in {output_xml}")
@@ -85,9 +112,16 @@ class Publisher:
         plan_key = self.ensure_container("Test Plan", plan, ids)
 
         payload = build_import_payload(self.project, tests, keys, summary, description, plan_key, environment)
-        result = self.client.import_execution(payload)
-        self.log(f"Test Execution {result.get('key')} created in Test Plan {plan_key}")
-        return {"testExecution": result.get("key"), "testPlan": plan_key, "testSet": set_key, "tests": keys}
+        execution = self.client.import_execution(payload)
+        exec_key = execution.get("key")
+        self.log(f"Test Execution {exec_key} created in Test Plan {plan_key}")
+        result = {"testExecution": exec_key, "testPlan": plan_key, "testSet": set_key, "tests": keys,
+                  "untagged": self.untagged(tests, keys)}
+
+        self.attach_evidence(output_xml, tests, issues, execution["id"])
+        if self.jira is not None:
+            self.attach_reports(output_xml.parent, exec_key, execution.get("self"))
+        return result
 
     # --- Tests -----------------------------------------------------------------------------------
 
@@ -98,7 +132,7 @@ class Publisher:
 
         issues, created, updated = [], 0, 0
         for test, key in zip(tests, tag_keys):
-            steps = [s.definition() for s in test.steps]
+            definition = test.definition()
             if key:
                 existing = found_by_key.get(key)
                 if not existing:
@@ -109,7 +143,7 @@ class Publisher:
 
             if existing is None:
                 new, warnings = self.client.create_test(self.project, test.name[:255], test_description(test),
-                                                        test_labels(test, self.project), steps)
+                                                        test_labels(test, self.project), TEST_TYPE, definition)
                 for w in warnings:
                     self.log(f"  warning creating '{test.name}': {w}")
                 issues.append({"issueId": new["issueId"], "key": new["jira"]["key"]})
@@ -117,17 +151,31 @@ class Publisher:
                 continue
 
             changed = False
-            if (existing.get("testType") or {}).get("name") != "Manual":
-                self.client.set_test_type(existing["issueId"], "Manual")
+            if (existing.get("testType") or {}).get("name") != TEST_TYPE:
+                # e.g. Manual tests from earlier runs: drop their steps, then make them Robot tests
+                if existing.get("steps"):
+                    self.client.remove_all_steps(existing["issueId"])
+                self.client.set_test_type(existing["issueId"], TEST_TYPE)
                 changed = True
-            if _normalize(existing.get("steps")) != _normalize(steps):
-                self.client.replace_steps(existing["issueId"], steps)
+            if changed or _clean(existing.get("unstructured")) != _clean(definition):
+                self.client.set_definition(existing["issueId"], definition)
                 changed = True
             updated += changed
             issues.append({"issueId": existing["issueId"], "key": existing["jira"]["key"]})
 
         self.log(f"Tests: {created} created, {updated} updated, {len(tests) - created - updated} unchanged")
         return issues
+
+    def untagged(self, tests, keys):
+        """Tests linked only by their identity label: list them so their key can be added as a tag."""
+        missing = [{"test": t.name, "key": k, "file": t.relative_source}
+                   for t, k in zip(tests, keys) if not t.key_from_tags(self.project)]
+        if missing:
+            self.log(f"{len(missing)} tests have no Xray key tag yet. Add these tags (or run "
+                     f".\\run.ps1 xray-tags <suite> locally and commit the change):")
+            for m in missing:
+                self.log(f"  {m['key']:<12} {m['test']}  ({m['file']})")
+        return missing
 
     def _lookup(self, field, values):
         """Existing Tests whose key or identity label is in values, as {value: test}."""
@@ -178,9 +226,36 @@ class Publisher:
         self.log(f"{kind} {key} '{name}' created with {len(test_issue_ids)} tests")
         return key
 
+    # --- Robot logs and reports ------------------------------------------------------------------
+
+    def attach_evidence(self, output_xml, tests, issues, execution_issue_id):
+        """A log.html of just that test on each test run."""
+        runs = self.client.find_test_runs(execution_issue_id)
+        with tempfile.TemporaryDirectory(prefix="xray-evidence-") as tmp:
+            for test, issue in zip(tests, issues):
+                run_id = runs.get(issue["issueId"])
+                if not run_id:
+                    raise ValueError(f"No test run for {issue['key']} in the new Test Execution")
+                log = single_test_log(output_xml, test.robot_id, Path(tmp) / evidence_name(issue["key"]))
+                data = base64.b64encode(log.read_bytes()).decode("ascii")
+                self.client.add_evidence(run_id, log.name, "text/html", data)
+        self.log(f"Evidence: a Robot log attached to each of the {len(tests)} test runs")
+
+    def attach_reports(self, results_dir, exec_key, exec_self_url):
+        """The run's full Robot report, log and output.xml on the Test Execution issue."""
+        paths = [Path(results_dir) / name for name in REPORT_FILES if (Path(results_dir) / name).exists()]
+        if not paths:
+            raise FileNotFoundError(f"No Robot report files in {results_dir}")
+        if not self.jira.base_url and exec_self_url:
+            parts = urlsplit(exec_self_url)  # https://<site>.atlassian.net/rest/api/2/issue/<id>
+            self.jira.base_url = f"{parts.scheme}://{parts.netloc}"
+        names = self.jira.attach(exec_key, paths)
+        self.log(f"Attached to {exec_key}: {', '.join(names)}")
+
 
 def dry_run(output_xml, project_key, test_set, plan, summary, description, environment=None):
     """Everything publish would send, without contacting Xray: test keys are shown as placeholders."""
+    output_xml = Path(output_xml)
     tests = read_output(output_xml)
     keys = [t.key_from_tags(project_key) or f"<{t.identity_label}>" for t in tests]
     return {
@@ -189,18 +264,19 @@ def dry_run(output_xml, project_key, test_set, plan, summary, description, envir
         "testSet": test_set,
         "testPlan": plan,
         "tests": [
-            {"summary": t.name, "key": k, "labels": test_labels(t, project_key), "description": test_description(t),
-             "steps": [s.definition() for s in t.steps]}
+            {"summary": t.name, "key": k, "testType": TEST_TYPE, "labels": test_labels(t, project_key),
+             "description": test_description(t), "definition": t.definition(),
+             "evidence": evidence_name(k)}
             for t, k in zip(tests, keys)
         ],
         "import": build_import_payload(project_key, tests, keys, summary, description, "<test plan>", environment),
+        "testExecutionAttachments": [name for name in REPORT_FILES if (output_xml.parent / name).exists()],
+        "untagged": [t.name for t in tests if not t.key_from_tags(project_key)],
     }
 
 
-def _normalize(steps):
-    def clean(value):
-        return (value or "").replace("\r\n", "\n").strip()
-    return [(clean(s.get("action")), clean(s.get("data")), clean(s.get("result"))) for s in (steps or [])]
+def _clean(text):
+    return (text or "").replace("\r\n", "\n").strip()
 
 
 def _iso(value):

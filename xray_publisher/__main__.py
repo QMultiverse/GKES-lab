@@ -5,9 +5,11 @@ Command line for the Robot Framework -> Xray publisher.
   python -m xray_publisher publish --suite grpc --plan "Regression" --dry-run results/grpc/xray-preview.json
   python -m xray_publisher publish --output path/to/output.xml --test-set "My set" --plan "Regression"
   python -m xray_publisher check
+  python -m xray_publisher tags --suite grpc
 
 publish uploads only from a Jenkins build (BUILD_URL is set): runs on developer machines never upload.
 Use --dry-run locally to see what would be sent. check only reads from Xray (credentials and project).
+tags reads the tests' keys from Xray and adds them as tags in the suite's .robot file (review, then commit).
 """
 
 import argparse
@@ -16,15 +18,17 @@ import os
 import sys
 from pathlib import Path
 
+from .jira_client import JiraClient, JiraError, load_jira_credentials
 from .publisher import Publisher, dry_run
+from .robot_tags import add_key_tags, keys_by_label, robot_tests
 from .xray_client import XrayClient, XrayError, load_credentials
 
-# The lab's suites: where run.ps1 writes their results, and the Xray Test Set each one belongs to
+# The lab's suites: where run.ps1 writes their results, the Xray Test Set each one belongs to, and its tests
 SUITES = {
-    "grpc": ("results/grpc/output.xml", "gRPC service"),
-    "kafka": ("results/kafka/output.xml", "Kafka pipeline"),
-    "es": ("results/es/output.xml", "Elasticsearch"),
-    "e2e": ("results/e2e/output.xml", "End to end"),
+    "grpc": ("results/grpc/output.xml", "gRPC service", "grpc-service/tests/grpc_employee_tests.robot"),
+    "kafka": ("results/kafka/output.xml", "Kafka pipeline", "kafka-pipeline/tests/kafka_es_pipeline_tests.robot"),
+    "es": ("results/es/output.xml", "Elasticsearch", "elasticsearch-tests/tests/elasticsearch_tests.robot"),
+    "e2e": ("results/e2e/output.xml", "End to end", "end-to-end/tests/employee_flow_tests.robot"),
 }
 
 
@@ -47,10 +51,14 @@ def main(argv=None):
     chk = sub.add_parser("check", help="read-only: check the credentials and list the project's Xray issues")
     chk.add_argument("--project", default=os.environ.get("XRAY_PROJECT_KEY"), help="Jira project key")
 
+    tag = sub.add_parser("tags", help="add the tests' Xray keys as tags in a suite's .robot file")
+    tag.add_argument("--suite", required=True, choices=sorted(SUITES), help="lab suite")
+    tag.add_argument("--project", default=os.environ.get("XRAY_PROJECT_KEY"), help="Jira project key")
+
     args = parser.parse_args(argv)
     if args.command == "publish":
         if args.suite:
-            default_output, default_set = SUITES[args.suite]
+            default_output, default_set, _ = SUITES[args.suite]
             args.output = args.output or Path(default_output)
             args.test_set = args.test_set or default_set
         if not args.output or not args.test_set:
@@ -58,8 +66,8 @@ def main(argv=None):
     if not args.project:
         parser.error("--project (or XRAY_PROJECT_KEY) is required")
     try:
-        return publish(args) if args.command == "publish" else check(args)
-    except (XrayError, ValueError, FileNotFoundError) as error:
+        return {"publish": publish, "check": check, "tags": tags}[args.command](args)
+    except (XrayError, JiraError, ValueError, FileNotFoundError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
 
@@ -80,24 +88,24 @@ def publish(args):
         preview = dry_run(args.output, args.project, args.test_set, args.plan, summary, description, args.environment)
         args.dry_run.parent.mkdir(parents=True, exist_ok=True)
         args.dry_run.write_text(json.dumps(preview, indent=2, ensure_ascii=False), encoding="utf-8")
-        steps = sum(len(t["steps"]) for t in preview["tests"])
-        print(f"Dry run: {len(preview['tests'])} tests, {steps} steps -> Test Set '{args.test_set}', "
-              f"Test Plan '{args.plan}'. Nothing sent. Preview: {args.dry_run}")
+        print(f"Dry run: {len(preview['tests'])} tests ({len(preview['untagged'])} without a key tag) -> "
+              f"Test Set '{args.test_set}', Test Plan '{args.plan}'. Nothing sent. Preview: {args.dry_run}")
         return 0
 
     if not build:
         raise ValueError("Refusing to upload: publishing to Xray only runs in Jenkins (BUILD_URL is not set). "
                          "Use --dry-run FILE to preview locally.")
 
+    jira = JiraClient(*load_jira_credentials())  # checked first, so a run is never published without its reports
     cid, secret, _ = load_credentials()
     client = XrayClient(cid, secret)
-    result = Publisher(client, args.project).publish(args.output, args.test_set, args.plan, summary, description,
-                                                     args.environment or None)
+    result = Publisher(client, args.project, jira=jira).publish(args.output, args.test_set, args.plan, summary,
+                                                                description, args.environment or None)
     if args.result_file:
         args.result_file.parent.mkdir(parents=True, exist_ok=True)
         args.result_file.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    jira = os.environ.get("JIRA_BASE_URL", "").rstrip("/")
-    link = f" {jira}/browse/{result['testExecution']}" if jira else ""
+    site = jira.base_url
+    link = f" {site}/browse/{result['testExecution']}" if site else ""
     print(f"Published: Test Execution {result['testExecution']}{link} (Test Plan {result['testPlan']}, "
           f"Test Set {result['testSet']})")
     return 0
@@ -115,6 +123,28 @@ def check(args):
     for kind, items in (("Test Set", sets), ("Test Plan", plans)):
         for item in items:
             print(f"  {kind} {item['jira']['key']}: {item['jira'].get('summary')}")
+    return 0
+
+
+def tags(args):
+    robot_file = Path(SUITES[args.suite][2])
+    tests = robot_tests(robot_file, args.project)
+    untagged = [(name, label) for name, label, key in tests if not key]
+    print(f"{robot_file}: {len(tests)} tests, {len(tests) - len(untagged)} already have a key tag")
+    if not untagged:
+        return 0
+    cid, secret, _ = load_credentials()
+    found = keys_by_label(XrayClient(cid, secret), args.project, [label for _, label in untagged])
+    keys = {name: found[label] for name, label in untagged if label in found}
+    for change in add_key_tags(robot_file, keys):
+        print(f"  {change.key:<12} {change.test}")
+    missing = [name for name, label in untagged if label not in found]
+    if missing:
+        print(f"{len(missing)} tests are not in Xray yet (the next Jenkins build creates them):")
+        for name in missing:
+            print(f"  {name}")
+    if keys:
+        print(f"Added {len(keys)} key tags to {robot_file}: review with git diff, then commit.")
     return 0
 
 

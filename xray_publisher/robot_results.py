@@ -1,12 +1,12 @@
 """
-Reads a Robot Framework output.xml and turns each test into an Xray Manual test:
+Reads a Robot Framework output.xml and describes each test for Xray as an automated (unstructured) test:
 
-- the test's top-level keywords (plus [Setup] and [Teardown]) become its steps
-- each step gets the status of that keyword in this run, and the failure message or logged messages as its
-  actual result
+- definition: the test's file, suite and name, then its top-level keywords (plus [Setup] and [Teardown]) as
+  written in the .robot file; it only changes when the test itself changes
+- keyword results: each top-level keyword's status in this run, with the failure message or what it logged
 
-Compound blocks (FOR, WHILE, IF, TRY, GROUP) are one step each: the block header is the step action and the
-keywords inside it are listed in the step data, so the step definition stays the same from run to run.
+Compound blocks (FOR, WHILE, IF, TRY, GROUP) are one line with the keywords inside them indented below,
+so the definition stays the same from run to run.
 """
 
 import hashlib
@@ -41,8 +41,9 @@ class Step:
 
 @dataclass
 class StepResult:
-    status: str
+    status: str            # Xray status, from STEP_STATUS
     actual_result: str
+    robot_status: str = "" # Robot's own: PASS, FAIL, SKIP, NOT RUN
 
 
 @dataclass
@@ -50,9 +51,11 @@ class RobotTest:
     name: str
     suite_name: str
     source: str
+    robot_id: str          # Robot's id in this output.xml, e.g. s1-s1-t3
+    suite_longname: str    # e.g. gRPC service.Grpc Employee Tests
     documentation: str
     tags: list
-    status: str            # Xray status: PASSED, FAILED, TODO
+    status: str            # Xray status, from TEST_STATUS
     message: str
     start: datetime
     end: datetime
@@ -62,16 +65,55 @@ class RobotTest:
     @property
     def identity_label(self):
         """Stable Jira label that ties this Robot test to its Xray Test issue."""
-        stem = Path(self.source).stem if self.source else self.suite_name
-        readable = f"rf-{_slug(stem)}-{_slug(self.name)}"[:120].rstrip("-")
-        digest = hashlib.sha1(f"{stem}::{self.name}".encode("utf-8")).hexdigest()[:8]
-        return f"{readable}-{digest}"
+        return identity_label(Path(self.source).stem if self.source else self.suite_name, self.name)
 
     def key_from_tags(self, project_key):
-        """A tag such as SCRUM-25 links the test to an existing Xray Test explicitly."""
-        pattern = re.compile(rf"^{re.escape(project_key)}-\d+$", re.IGNORECASE)
-        keys = [t.upper() for t in self.tags if pattern.match(t)]
-        return keys[0] if keys else None
+        """A tag such as SCRUM-25 links the test to its Xray Test explicitly."""
+        return key_from_tags(self.tags, project_key)
+
+    @property
+    def relative_source(self):
+        """The .robot file relative to the current folder (the repository root in Jenkins and run.ps1)."""
+        if not self.source:
+            return ""
+        path = Path(self.source)
+        try:
+            return path.resolve().relative_to(Path.cwd().resolve()).as_posix()
+        except ValueError:
+            return path.name
+
+    def definition(self):
+        """The Xray Test's definition: what the test is and does, independent of any one run."""
+        lines = ["Robot Framework test"]
+        if self.relative_source:
+            lines.append(f"File:  {self.relative_source}")
+        lines += [f"Suite: {self.suite_longname}", f"Test:  {self.name}", ""]
+        for step in self.steps:
+            lines.append(step.action)
+            lines += [f"  {line}" for line in step.data.splitlines()]
+        return "\n".join(lines)
+
+    def keyword_report(self):
+        """One line per top-level keyword with its Robot status, and the message of any that failed."""
+        lines = []
+        for step, result in zip(self.steps, self.step_results):
+            lines.append(f"{result.robot_status or result.status:<7} {step.action}")
+            if result.robot_status == "FAIL" and result.actual_result:
+                lines += [f"        -> {line}" for line in result.actual_result.splitlines()]
+        return "\n".join(lines)
+
+
+def identity_label(file_stem, test_name):
+    """rf-<file>-<test>-<hash>: the same for the same test in the same .robot file, on every machine."""
+    readable = f"rf-{_slug(file_stem)}-{_slug(test_name)}"[:120].rstrip("-")
+    digest = hashlib.sha1(f"{file_stem}::{test_name}".encode("utf-8")).hexdigest()[:8]
+    return f"{readable}-{digest}"
+
+
+def key_from_tags(tags, project_key):
+    pattern = re.compile(rf"^{re.escape(project_key)}-\d+$", re.IGNORECASE)
+    keys = [t.upper() for t in tags if pattern.match(t)]
+    return keys[0] if keys else None
 
 
 def read_output(path):
@@ -94,12 +136,15 @@ def _to_robot_test(test):
         if prefix:
             action = f"{prefix}{SEP}{action}"
         steps.append(Step(action=action, data=data))
-        results.append(StepResult(status=STEP_STATUS.get(item.status, "TODO"), actual_result=_actual_result(item)))
+        results.append(StepResult(status=STEP_STATUS.get(item.status, "TODO"), actual_result=_actual_result(item),
+                                  robot_status=item.status))
 
     return RobotTest(
         name=test.name,
         suite_name=test.parent.name if test.parent else "",
         source=str(test.source or ""),
+        robot_id=test.id,
+        suite_longname=test.parent.full_name if test.parent else "",
         documentation=test.doc or "",
         tags=list(test.tags),
         status=TEST_STATUS.get(test.status, "TODO"),
