@@ -12,10 +12,13 @@
   test <suite> [robot args]  run one suite: grpc | es | kafka | e2e | all
                              e.g. .\run.ps1 test grpc --include smoke
                              Docker groups the suite needs are started for you.
+  combine                    merge the suites' last results into results\all (report.html, log.html)
   xray-preview <suite>       show what Jenkins would publish to Xray for a suite's last results
                              (written to results\<suite>\xray-preview.json; nothing is uploaded)
   xray-tags <suite>          add the tests' Xray keys (e.g. SCRUM-20) as tags in the suite's .robot file
                              (reads Xray only; review with git diff, then commit)
+  xray-create <suite>        create the suite's missing Xray tests from the .robot file, without running
+                             them, and tag them (writes to Xray: shows the plan and asks first)
                              Only the Jenkins pipelines publish to Xray: see jenkins\README.md
 #>
 param(
@@ -92,6 +95,18 @@ function Stop-GrpcServer($Proc) {
     }
 }
 
+# The suites: Robot suite name (also the start of every test's long name in Xray) and test folder
+$Suites = [ordered]@{
+    grpc  = @{ Name = "gRPC service";   Tests = "grpc-service\tests" }
+    es    = @{ Name = "Elasticsearch";  Tests = "elasticsearch-tests\tests" }
+    kafka = @{ Name = "Kafka pipeline"; Tests = "kafka-pipeline\tests" }
+    e2e   = @{ Name = "End to end";     Tests = "end-to-end\tests" }
+}
+
+function Assert-Suite([string] $Suite) {
+    if (-not $Suites.Contains($Suite)) { throw "Say which suite: $($Suites.Keys -join ', ')." }
+}
+
 function Invoke-Robot([string] $Name, [string] $OutDir, [string] $Tests) {
     Write-Step "Running $Name tests"
     & $Py -m robot --name $Name --outputdir (Join-Path $Results $OutDir) @RobotArgs $Tests | Out-Host
@@ -99,26 +114,30 @@ function Invoke-Robot([string] $Name, [string] $OutDir, [string] $Tests) {
 }
 
 function Invoke-Suite([string] $Suite) {
+    if (-not $Suites.Contains($Suite)) { throw "Unknown suite '$Suite': use grpc, es, kafka, e2e or all." }
+    $s = $Suites[$Suite]
     switch ($Suite) {
         "grpc" {
             $server = Start-GrpcServer $false
-            try { return Invoke-Robot "gRPC service" "grpc" "grpc-service\tests" } finally { Stop-GrpcServer $server }
+            try { return Invoke-Robot $s.Name $Suite $s.Tests } finally { Stop-GrpcServer $server }
         }
-        "es" {
-            Start-Stack "es"
-            return Invoke-Robot "Elasticsearch" "es" "elasticsearch-tests\tests"
-        }
-        "kafka" {
-            Start-Stack "kafka"
-            return Invoke-Robot "Kafka pipeline" "kafka" "kafka-pipeline\tests"
-        }
+        "es" { Start-Stack "es"; return Invoke-Robot $s.Name $Suite $s.Tests }
+        "kafka" { Start-Stack "kafka"; return Invoke-Robot $s.Name $Suite $s.Tests }
         "e2e" {
             Start-Stack "kafka"
             $server = Start-GrpcServer $true
-            try { return Invoke-Robot "End to end" "e2e" "end-to-end\tests" } finally { Stop-GrpcServer $server }
+            try { return Invoke-Robot $s.Name $Suite $s.Tests } finally { Stop-GrpcServer $server }
         }
-        default { throw "Unknown suite '$Suite': use grpc, es, kafka, e2e or all." }
     }
+}
+
+function Merge-Results {
+    $outputs = $Suites.Keys | ForEach-Object { Join-Path $Results "$_\output.xml" } | Where-Object { Test-Path $_ }
+    if (-not $outputs) { throw "No suite results to combine: run a suite first." }
+    Write-Step "Combining $(@($outputs).Count) suite results into results\all"
+    & $Py -m robot.rebot --name "gRPC Kafka Elasticsearch lab" --outputdir (Join-Path $Results "all") --output output.xml $outputs | Out-Null
+    # rebot exits with the number of failed tests: only 252 and above mean it could not combine them
+    if ($LASTEXITCODE -ge 252) { throw "Combining the results failed" }
 }
 
 # --- Xray preview and tags ---------------------------------------------------------------------
@@ -126,7 +145,7 @@ function Invoke-Suite([string] $Suite) {
 # pipeline would send (written to results\<suite>\xray-preview.json), and add the tests' Xray keys as tags.
 
 function Show-XrayPreview([string] $Suite) {
-    if ($Suite -notin @("grpc", "es", "kafka", "e2e")) { throw "Say which suite: grpc, es, kafka or e2e." }
+    Assert-Suite $Suite
     $project = if ($env:XRAY_PROJECT_KEY) { $env:XRAY_PROJECT_KEY } else { "SCRUM" }
     & $Py -m xray_publisher publish --suite $Suite --project $project --plan "(preview)" `
         --dry-run (Join-Path $Results "$Suite\xray-preview.json") | Out-Host
@@ -134,10 +153,25 @@ function Show-XrayPreview([string] $Suite) {
 }
 
 function Add-XrayTags([string] $Suite) {
-    if ($Suite -notin @("grpc", "es", "kafka", "e2e")) { throw "Say which suite: grpc, es, kafka or e2e." }
+    Assert-Suite $Suite
     $project = if ($env:XRAY_PROJECT_KEY) { $env:XRAY_PROJECT_KEY } else { "SCRUM" }
     & $Py -m xray_publisher tags --suite $Suite --project $project | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Adding the Xray key tags failed" }
+}
+
+# xray-create: Robot's dry run reads the tests and their keywords without executing anything (no Docker or
+# gRPC server needed), so the tests' definitions come out as they do from a real run.
+function New-XrayTests([string] $Suite) {
+    Assert-Suite $Suite
+    if ($Suite -in @("grpc", "e2e")) { Update-GrpcCode }  # their libraries import the generated gRPC code
+    $s = $Suites[$Suite]
+    $out = Join-Path $Results "xray-create\$Suite"
+    Write-Step "Reading the $($s.Name) tests (Robot dry run: nothing is executed)"
+    & $Py -m robot --dryrun --name $s.Name --outputdir $out --log NONE --report NONE $s.Tests | Out-Null
+    if (-not (Test-Path (Join-Path $out "output.xml"))) { throw "Robot dry run failed for $Suite" }
+    $project = if ($env:XRAY_PROJECT_KEY) { $env:XRAY_PROJECT_KEY } else { "SCRUM" }
+    & $Py -m xray_publisher create --suite $Suite --project $project --output (Join-Path $out "output.xml") | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Creating the Xray tests failed" }
 }
 
 switch ($Command) {
@@ -176,13 +210,11 @@ switch ($Command) {
         if (-not $Target) { throw "Say which suite: grpc, es, kafka, e2e or all." }
         if ($Target -eq "all") {
             $failed = @()
-            foreach ($s in @("grpc", "es", "kafka", "e2e")) {
+            foreach ($s in $Suites.Keys) {
                 $rc = Invoke-Suite $s
                 if ($rc -ne 0) { $failed += $s }
             }
-            Write-Step "Combining reports into results\all"
-            $outputs = @("grpc", "es", "kafka", "e2e") | ForEach-Object { Join-Path $Results "$_\output.xml" } | Where-Object { Test-Path $_ }
-            & $Py -m robot.rebot --name "gRPC Kafka Elasticsearch lab" --outputdir (Join-Path $Results "all") --output output.xml $outputs | Out-Null
+            Merge-Results
             if ($failed.Count -gt 0) { Write-Host "Failed suites: $($failed -join ', ')" -ForegroundColor Red; exit 1 }
             Write-Host "All suites passed. Report: results\all\report.html" -ForegroundColor Green
         } else {
@@ -192,6 +224,8 @@ switch ($Command) {
         }
     }
     "xray-preview" { Assert-Venv; Show-XrayPreview $Target }
+    "combine" { Assert-Venv; Merge-Results; Write-Host "Report: results\all\report.html" }
     "xray-tags" { Assert-Venv; Add-XrayTags $Target }
-    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 20) | Select-Object -Skip 1 -First 18 }
+    "xray-create" { Assert-Venv; New-XrayTests $Target }
+    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 23) | Select-Object -Skip 1 -First 21 }
 }

@@ -187,7 +187,7 @@ class FakeXray:
 
 class FakeJira:
     def __init__(self):
-        self.base_url = ""
+        self.base_url = "https://example.atlassian.net"
         self.attached = []
 
     def attach(self, key, paths):
@@ -249,7 +249,6 @@ class PublisherTests(RobotFixture):
         jira = FakeJira()
         self.publish(FakeXray(existing=[self.tagged_test_in_xray()]), jira=jira)
         self.assertEqual(jira.attached, [("SCRUM-999", ["report.html", "log.html", "output.xml"])])
-        self.assertEqual(jira.base_url, "https://example.atlassian.net")  # from the import response
 
     def test_later_runs_reuse_tests_set_and_plan(self):
         existing = [self.tagged_test_in_xray()]
@@ -287,6 +286,24 @@ class PublisherTests(RobotFixture):
         xray = FakeXray(existing=[self.tagged_test_in_xray()], test_plans=[similar])
         self.publish(xray)
         self.assertIn("create_test_plan", xray.names())
+
+    def test_create_makes_only_the_missing_tests_and_fills_the_test_set(self):
+        known = {"issueId": "5", "testType": {"name": "Robot"}, "unstructured": "", "steps": [],
+                 "jira": {"key": "SCRUM-5", "summary": "Passing Test", "labels": [self.tests[0].identity_label]}}
+        xray = FakeXray(existing=[known])
+        publisher = Publisher(xray, "SCRUM", log=lambda _: None)
+        plan = publisher.plan_creation(self.tests)
+        self.assertEqual([(t.name, bool(e)) for t, e in plan], [("Passing Test", True), ("Failing Test", False)])
+        self.assertNotIn("create_test", xray.names())  # planning changes nothing
+
+        keys = publisher.create_tests(plan, "Sample set")
+        created = [c for c in xray.calls if c[0] == "create_test"]
+        self.assertEqual([c[1] for c in created], ["Failing Test"])
+        self.assertEqual(created[0][3], "Robot")
+        self.assertEqual(keys["Passing Test"], "SCRUM-5")
+        test_set = next(c for c in xray.calls if c[0] == "create_test_set")
+        self.assertEqual(test_set[2], ["5", xray.created[0]])  # the existing test and the new one
+        self.assertNotIn("import_execution", xray.names())  # never results
 
     def test_tag_for_a_missing_test_is_an_error(self):
         with self.assertRaisesRegex(ValueError, "SCRUM-42"):
@@ -343,6 +360,27 @@ class CommandLineTests(RobotFixture):
                                  "--test-set", "Set", "--plan", "Plan"])
         self.assertEqual(code, 1)
         client.assert_not_called()
+
+    def test_publish_needs_the_jira_site_before_sending_anything(self):
+        env = {"BUILD_URL": "http://jenkins/job/x/1/", "JIRA_USER": "u", "JIRA_API_TOKEN": "t"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("JIRA_BASE_URL", None)
+            with mock.patch.object(cli, "XrayClient") as client, mock.patch("sys.stderr") as err:
+                code = cli.main(["publish", "--output", str(self.output), "--project", "SCRUM",
+                                 "--test-set", "Set", "--plan", "Plan"])
+        self.assertEqual(code, 1)
+        client.assert_not_called()
+        self.assertIn("JIRA_BASE_URL", "".join(str(c) for c in err.write.call_args_list))
+
+    def test_create_asks_first_and_changes_nothing_without_yes(self):
+        xray = FakeXray()
+        with mock.patch.object(cli, "XrayClient", return_value=xray), mock.patch.object(cli, "load_credentials",
+                return_value=("id", "secret", "test")), mock.patch("builtins.input", return_value="no"), \
+                mock.patch("builtins.print"), mock.patch.object(cli, "add_key_tags") as tagger:
+            code = cli.main(["create", "--suite", "grpc", "--output", str(self.output), "--project", "SCRUM"])
+        self.assertEqual(code, 0)  # saying no is not an error
+        self.assertNotIn("create_test", xray.names())
+        tagger.assert_not_called()
 
     def test_dry_run_writes_the_preview_and_sends_nothing(self):
         preview = self.dir / "preview.json"

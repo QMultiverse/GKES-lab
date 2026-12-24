@@ -174,8 +174,8 @@ class XrayClient:
     # --- Results import --------------------------------------------------------------------------
 
     def import_execution(self, payload):
-        """Xray JSON format: creates a Test Execution with the results. Returns {id, key, self}: self is the
-        issue's Jira REST URL, so it also tells which Jira site the project is on."""
+        """Xray JSON format: creates a Test Execution with the results. Returns {id, key, self}
+        (self goes through Atlassian's API gateway, not the Jira site: see jira_client)."""
         response = self.session.post(f"{self.base_url}/api/v2/import/execution", json=payload, timeout=self.timeout)
         if response.status_code != 200:
             raise XrayError(f"Xray results import failed (HTTP {response.status_code}): {response.text[:1000]}")

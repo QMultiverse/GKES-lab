@@ -18,7 +18,6 @@ import re
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from .robot_logs import single_test_log
 from .robot_results import read_output
@@ -120,7 +119,7 @@ class Publisher:
 
         self.attach_evidence(output_xml, tests, issues, execution["id"])
         if self.jira is not None:
-            self.attach_reports(output_xml.parent, exec_key, execution.get("self"))
+            self.attach_reports(output_xml.parent, exec_key)
         return result
 
     # --- Tests -----------------------------------------------------------------------------------
@@ -142,11 +141,7 @@ class Publisher:
                 existing = found_by_label.get(test.identity_label)
 
             if existing is None:
-                new, warnings = self.client.create_test(self.project, test.name[:255], test_description(test),
-                                                        test_labels(test, self.project), TEST_TYPE, definition)
-                for w in warnings:
-                    self.log(f"  warning creating '{test.name}': {w}")
-                issues.append({"issueId": new["issueId"], "key": new["jira"]["key"]})
+                issues.append(self._create(test))
                 created += 1
                 continue
 
@@ -165,6 +160,32 @@ class Publisher:
 
         self.log(f"Tests: {created} created, {updated} updated, {len(tests) - created - updated} unchanged")
         return issues
+
+    def _create(self, test):
+        new, warnings = self.client.create_test(self.project, test.name[:255], test_description(test),
+                                                test_labels(test, self.project), TEST_TYPE, test.definition())
+        for w in warnings:
+            self.log(f"  warning creating '{test.name}': {w}")
+        return {"issueId": new["issueId"], "key": new["jira"]["key"]}
+
+    def plan_creation(self, tests):
+        """For xray-create: what each untagged test needs, without changing anything.
+        Returns [(test, existing issue or None)] for the tests without a key tag."""
+        untagged = [t for t in tests if not t.key_from_tags(self.project)]
+        found = self._lookup("labels", [t.identity_label for t in untagged])
+        return [(t, found.get(t.identity_label)) for t in untagged]
+
+    def create_tests(self, plan, test_set):
+        """For xray-create: create the planned tests that Xray does not have, and put every planned test in
+        the suite's Test Set. Returns {test name: key} for all of them."""
+        keys, issue_ids = {}, []
+        for test, existing in plan:
+            issue = {"issueId": existing["issueId"], "key": existing["jira"]["key"]} if existing else self._create(test)
+            keys[test.name] = issue["key"]
+            issue_ids.append(issue["issueId"])
+        if issue_ids:
+            self.ensure_container("Test Set", test_set, issue_ids)
+        return keys
 
     def untagged(self, tests, keys):
         """Tests linked only by their identity label: list them so their key can be added as a tag."""
@@ -241,14 +262,11 @@ class Publisher:
                 self.client.add_evidence(run_id, log.name, "text/html", data)
         self.log(f"Evidence: a Robot log attached to each of the {len(tests)} test runs")
 
-    def attach_reports(self, results_dir, exec_key, exec_self_url):
+    def attach_reports(self, results_dir, exec_key):
         """The run's full Robot report, log and output.xml on the Test Execution issue."""
         paths = [Path(results_dir) / name for name in REPORT_FILES if (Path(results_dir) / name).exists()]
         if not paths:
             raise FileNotFoundError(f"No Robot report files in {results_dir}")
-        if not self.jira.base_url and exec_self_url:
-            parts = urlsplit(exec_self_url)  # https://<site>.atlassian.net/rest/api/2/issue/<id>
-            self.jira.base_url = f"{parts.scheme}://{parts.netloc}"
         names = self.jira.attach(exec_key, paths)
         self.log(f"Attached to {exec_key}: {', '.join(names)}")
 

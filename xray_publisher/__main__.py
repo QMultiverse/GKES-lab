@@ -6,10 +6,13 @@ Command line for the Robot Framework -> Xray publisher.
   python -m xray_publisher publish --output path/to/output.xml --test-set "My set" --plan "Regression"
   python -m xray_publisher check
   python -m xray_publisher tags --suite grpc
+  python -m xray_publisher create --suite kafka --output results/xray-create/kafka/output.xml
 
 publish uploads only from a Jenkins build (BUILD_URL is set): runs on developer machines never upload.
 Use --dry-run locally to see what would be sent. check only reads from Xray (credentials and project).
 tags reads the tests' keys from Xray and adds them as tags in the suite's .robot file (review, then commit).
+create is the one local command that writes to Xray: it creates a suite's missing tests (definitions only,
+never results) from a Robot dry run, adds them to the suite's Test Set and tags them; it asks first.
 """
 
 import argparse
@@ -18,8 +21,9 @@ import os
 import sys
 from pathlib import Path
 
-from .jira_client import JiraClient, JiraError, load_jira_credentials
+from .jira_client import JiraError, jira_from_environment
 from .publisher import Publisher, dry_run
+from .robot_results import read_output
 from .robot_tags import add_key_tags, keys_by_label, robot_tests
 from .xray_client import XrayClient, XrayError, load_credentials
 
@@ -55,6 +59,12 @@ def main(argv=None):
     tag.add_argument("--suite", required=True, choices=sorted(SUITES), help="lab suite")
     tag.add_argument("--project", default=os.environ.get("XRAY_PROJECT_KEY"), help="Jira project key")
 
+    new = sub.add_parser("create", help="create a suite's missing Xray tests from a Robot dry run, and tag them")
+    new.add_argument("--suite", required=True, choices=sorted(SUITES), help="lab suite")
+    new.add_argument("--output", required=True, type=Path, help="output.xml of a Robot --dryrun of the suite")
+    new.add_argument("--project", default=os.environ.get("XRAY_PROJECT_KEY"), help="Jira project key")
+    new.add_argument("--yes", action="store_true", help="do not ask before creating")
+
     args = parser.parse_args(argv)
     if args.command == "publish":
         if args.suite:
@@ -66,7 +76,7 @@ def main(argv=None):
     if not args.project:
         parser.error("--project (or XRAY_PROJECT_KEY) is required")
     try:
-        return {"publish": publish, "check": check, "tags": tags}[args.command](args)
+        return {"publish": publish, "check": check, "tags": tags, "create": create}[args.command](args)
     except (XrayError, JiraError, ValueError, FileNotFoundError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
@@ -96,7 +106,7 @@ def publish(args):
         raise ValueError("Refusing to upload: publishing to Xray only runs in Jenkins (BUILD_URL is not set). "
                          "Use --dry-run FILE to preview locally.")
 
-    jira = JiraClient(*load_jira_credentials())  # checked first, so a run is never published without its reports
+    jira = jira_from_environment()  # checked first, so a run is never published without its reports
     cid, secret, _ = load_credentials()
     client = XrayClient(cid, secret)
     result = Publisher(client, args.project, jira=jira).publish(args.output, args.test_set, args.plan, summary,
@@ -104,8 +114,7 @@ def publish(args):
     if args.result_file:
         args.result_file.parent.mkdir(parents=True, exist_ok=True)
         args.result_file.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    site = jira.base_url
-    link = f" {site}/browse/{result['testExecution']}" if site else ""
+    link = f" {jira.base_url}/browse/{result['testExecution']}"
     print(f"Published: Test Execution {result['testExecution']}{link} (Test Plan {result['testPlan']}, "
           f"Test Set {result['testSet']})")
     return 0
@@ -145,6 +154,43 @@ def tags(args):
             print(f"  {name}")
     if keys:
         print(f"Added {len(keys)} key tags to {robot_file}: review with git diff, then commit.")
+    return 0
+
+
+def create(args):
+    _, test_set, robot_file = SUITES[args.suite]
+    tests = read_output(args.output)
+    if not tests:
+        raise ValueError(f"No tests in {args.output}")
+    client = XrayClient(*load_credentials()[:2])
+    publisher = Publisher(client, args.project)
+    plan = publisher.plan_creation(tests)
+    to_create = [t for t, existing in plan if existing is None]
+    to_tag = [(t, e) for t, e in plan if e is not None]
+    print(f"{robot_file}: {len(tests)} tests, {len(tests) - len(plan)} already have a key tag")
+    if not plan:
+        return 0
+    if to_create:
+        print(f"Create {len(to_create)} Robot tests in {args.project} (definitions only, no results):")
+        for t in to_create:
+            print(f"  {t.name}")
+    if to_tag:
+        print(f"Already in Xray, only to be tagged: {len(to_tag)}")
+        for t, e in to_tag:
+            print(f"  {e['jira']['key']:<12} {t.name}")
+    print(f"Then add them to the Test Set '{test_set}' and write their key tags into {robot_file}.")
+    if not args.yes:
+        try:
+            answer = input("Type yes to go ahead: ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() != "yes":
+            print("Cancelled: nothing changed.")
+            return 0
+    keys = publisher.create_tests(plan, test_set)
+    for change in add_key_tags(robot_file, keys):
+        print(f"  {change.key:<12} {change.test}")
+    print(f"Tagged {len(keys)} tests in {robot_file}: review with git diff, then commit.")
     return 0
 
 

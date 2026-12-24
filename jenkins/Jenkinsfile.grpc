@@ -5,5 +5,5 @@
 node('lab-windows') {
     checkout scm
     def lab = load 'jenkins/lab-pipeline.groovy'
-    lab.run(suite: 'grpc', usesDocker: false)
+    lab.run(suites: ['grpc'], usesDocker: false)
 }

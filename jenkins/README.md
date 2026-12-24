@@ -1,15 +1,24 @@
 # Jenkins pipelines → Xray
 
-Four pipelines, one per suite. Each runs its Robot suite and publishes the results to Xray (Jira project `SCRUM`):
+One pipeline per suite, plus one that runs them all in turn. Each runs its Robot suites and publishes the results
+to Xray (Jira project `SCRUM`):
 
-| Job (suggested name) | Script path | Xray Test Set | Docker |
-|---|---|---|---|
-| `lab-grpc` | `jenkins/Jenkinsfile.grpc` | gRPC service | no |
-| `lab-kafka` | `jenkins/Jenkinsfile.kafka` | Kafka pipeline | yes |
-| `lab-es` | `jenkins/Jenkinsfile.es` | Elasticsearch | yes |
-| `lab-e2e` | `jenkins/Jenkinsfile.e2e` | End to end | yes |
+| Job (suggested name) | Script path | Suites | Xray Test Set(s) | Docker |
+|---|---|---|---|---|
+| `lab-grpc` | `jenkins/Jenkinsfile.grpc` | grpc | gRPC service | no |
+| `lab-kafka` | `jenkins/Jenkinsfile.kafka` | kafka | Kafka pipeline | yes |
+| `lab-es` | `jenkins/Jenkinsfile.es` | es | Elasticsearch | yes |
+| `lab-e2e` | `jenkins/Jenkinsfile.e2e` | e2e | End to end | yes |
+| `lab-all` | `jenkins/Jenkinsfile.all` | grpc, kafka, es, e2e | all four | yes |
 
-Every build: **Setup → Test → Robot report → Publish to Xray → Cleanup** (`jenkins/lab-pipeline.groovy`).
+Every build: **Setup → Test: \<suite\> (one stage per suite) → Robot report → Publish to Xray → Cleanup**
+(`jenkins/lab-pipeline.groovy`, shared by all five jobs).
+
+`lab-all` runs the suites one after the other: failed tests make the build UNSTABLE and the next suite still
+runs; Docker starts with the first suite that needs it and stops once at the end. Jenkins shows one Robot
+report for all suites (merged with `.\run.ps1 combine`), while Xray gets **one Test Execution per suite**, each
+in its suite's Test Set, exactly as the single-suite jobs produce. A suite that produced no results at all
+fails the build after the others are published. The build description lists each suite's Test Execution.
 
 In Xray, each build:
 - creates or updates the suite's tests as automated tests of type **Robot** (unstructured): the definition is
@@ -73,12 +82,13 @@ Manage Jenkins → Credentials → System → Global → **Add credentials**, tw
 | **`xray-cloud-api`** | the Xray API key's **Client ID** | its **Client Secret** | tests, Test Sets, Test Plans, results, evidence |
 | **`jira-api`** | your Jira login email | a Jira **API token** (id.atlassian.com → Security → API tokens) | attaching the Robot reports to the Test Execution: the Xray key cannot attach files to Jira issues |
 
-Both are required: the publish stops before sending anything if either is missing.
-
-Optional global environment variables (Manage Jenkins → System → Global properties):
+Global environment variables (Manage Jenkins → System → Global properties → Environment variables):
+- **`JIRA_BASE_URL`** = `https://<your-site>.atlassian.net`: **required**, the Jira site to attach the reports
+  to (Xray's answers do not name it). The publish also prints the link to the Test Execution with it.
 - `XRAY_PROJECT_KEY` (default `SCRUM`)
-- `JIRA_BASE_URL` = `https://<your-site>.atlassian.net`; not needed, the site is taken from Xray's answer
 - `XRAY_BASE_URL`, only if your Xray uses a regional host
+
+Both credentials and `JIRA_BASE_URL` are required: the publish stops before sending anything if one is missing.
 
 ### Xray project setup
 - A test type named **`Robot`** of kind **Unstructured** (Xray project settings → Test Types)
@@ -89,8 +99,9 @@ Optional global environment variables (Manage Jenkins → System → Global prop
 The jobs check the code out from GitHub: https://github.com/QMultiverse/GKES-lab (public, so no
 credentials are needed).
 
-### 5. The four jobs
-For each row of the table: New Item → name → **Pipeline** → Pipeline section: **Pipeline script from SCM**,
+### 5. The jobs
+Create `lab-grpc` first; for the others, New Item → name → **Copy from** `lab-grpc` and change only the
+**Script Path**: the parameters and settings come along. For each row of the table: New Item → name → **Pipeline** → Pipeline section: **Pipeline script from SCM**,
 Git, `https://github.com/QMultiverse/GKES-lab.git` (no credentials), branch `*/main`, **Script Path** as in the table.
 
 In the same job's **General** section:
@@ -132,3 +143,17 @@ TC001: Verify GRPC Server Connection
   `.robot` file), then review with `git diff` and commit. Until it has a tag, renaming the test creates a
   new Xray Test.
 - The key tag is not copied into the Xray Test's labels; the other Robot tags are.
+
+### Tagging a new suite or new tests
+**Run, then tag** (the usual way, only Jenkins writes to Xray):
+1. Run the suite's job: its first build creates the Xray tests and publishes the results; the description
+   says how many tests have no key tag.
+2. Locally: `.\run.ps1 xray-tags <suite>`, review with `git diff`, commit and push.
+
+**Create, then run** (`.\run.ps1 xray-create <suite>`), for tests that should be in Xray before they first run:
+- Reads the suite with a Robot **dry run** (nothing is executed, no Docker needed), so the definitions are the
+  same as a real run's, then shows what it would do and asks you to type `yes`.
+- Creates the missing Robot tests (definitions only, never results), adds them to the suite's Test Set and
+  writes their key tags into the `.robot` file. Tests already in Xray are only tagged. Review with `git diff`,
+  commit and push.
+- It is the one local command that writes to Xray, using the API key in `~/.xray/credentials.json`.
