@@ -22,7 +22,7 @@ ${TIMEOUT}         90
 E2E001: Created Employee Reaches Elasticsearch
     [Documentation]    An employee created through gRPC is published to Kafka and indexed by Logstash,
     ...                which adds the salary category.
-    [Tags]    smoke    grpc    kafka    es
+    [Tags]    SCRUM-77    smoke    grpc    kafka    es
     ${employee}=    Create Employee    ${NAME}    ${EMAIL}    Engineering    31    82000
     ${event}=    Wait For Employee Event    employee_created
     Should Be Equal As Integers    ${event}[id]    ${employee}[id]
@@ -35,7 +35,7 @@ E2E001: Created Employee Reaches Elasticsearch
 
 E2E002: Updated Employee Reaches Elasticsearch
     [Documentation]    An update through gRPC produces a second event with the new values.
-    [Tags]    grpc    kafka    es
+    [Tags]    SCRUM-78    grpc    kafka    es
     Skip If    not ${EMPLOYEE_ID}    E2E001 did not create the employee
     Update Employee    ${EMPLOYEE_ID}    ${NAME}    ${EMAIL}    Sales    32    65000
     ${event}=    Wait For Employee Event    employee_updated
@@ -44,7 +44,7 @@ E2E002: Updated Employee Reaches Elasticsearch
 
 E2E003: Deleted Employee Reaches Elasticsearch
     [Documentation]    A delete through gRPC produces a final event, and the employee is gone from the service.
-    [Tags]    grpc    kafka    es
+    [Tags]    SCRUM-79    grpc    kafka    es
     Skip If    not ${EMPLOYEE_ID}    E2E001 did not create the employee
     ${result}=    Delete Employee    ${EMPLOYEE_ID}
     Should Be True    ${result}[success]

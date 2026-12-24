@@ -340,6 +340,30 @@ class PublisherTests(RobotFixture):
         skipped_in_test = dataclasses.replace(self.tests[0], status="TODO", message="Skipped by the test itself")
         self.assertFalse(skipped_in_test.skipped_by_option)
 
+    def test_test_runs_created_late_are_waited_for(self):
+        xray = FakeXray(existing=[self.tagged_test_in_xray()])
+        real = xray.find_test_runs
+        asks = []
+
+        def late_runs(exec_id):  # first ask: no runs yet; then all of them
+            asks.append(exec_id)
+            return {} if len(asks) == 1 else real(exec_id)
+        xray.find_test_runs = late_runs
+        log = []
+        with mock.patch("xray_publisher.publisher.time.sleep") as sleep:
+            Publisher(xray, "SCRUM", log=log.append).publish(self.output, "Sample set", "Regression", "s", "d")
+        sleep.assert_called_once_with(2)
+        self.assertTrue(any("asking again in 2 s" in line for line in log))
+        self.assertEqual(xray.names().count("add_evidence"), 3)
+
+    def test_test_runs_that_never_appear_are_an_error(self):
+        xray = FakeXray(existing=[self.tagged_test_in_xray()])
+        xray.find_test_runs = lambda exec_id: {}
+        with mock.patch("xray_publisher.publisher.time.sleep") as sleep:
+            with self.assertRaisesRegex(ValueError, "has not created test runs for .* 30 s after the import"):
+                Publisher(xray, "SCRUM", log=lambda _: None).publish(self.output, "Sample set", "Regression", "s", "d")
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 4, 8, 16])
+
     def test_tag_for_a_missing_test_is_an_error(self):
         with self.assertRaisesRegex(ValueError, "SCRUM-42"):
             self.publish(FakeXray())

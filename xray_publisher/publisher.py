@@ -16,6 +16,7 @@ Publishes one Robot Framework run to Xray:
 import base64
 import re
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -25,6 +26,8 @@ from .robot_results import read_output
 CHUNK = 50  # issues per JQL "in (...)" clause
 TEST_TYPE = "Robot"  # an unstructured test type in the Xray project
 REPORT_FILES = ("report.html", "log.html", "output.xml")
+# Xray creates a new Test Execution's test runs shortly after the import: seconds to wait before asking again
+RUN_WAITS = (2, 4, 8, 16)
 
 
 def run_comment(test):
@@ -260,16 +263,32 @@ class Publisher:
 
     def attach_evidence(self, output_xml, tests, issues, execution_issue_id):
         """A log.html of just that test on each test run."""
-        runs = self.client.find_test_runs(execution_issue_id)
+        runs = self.wait_for_test_runs(execution_issue_id, issues)
         with tempfile.TemporaryDirectory(prefix="xray-evidence-") as tmp:
             for test, issue in zip(tests, issues):
-                run_id = runs.get(issue["issueId"])
-                if not run_id:
-                    raise ValueError(f"No test run for {issue['key']} in the new Test Execution")
+                run_id = runs[issue["issueId"]]
                 log = single_test_log(output_xml, test.robot_id, Path(tmp) / evidence_name(issue["key"]))
                 data = base64.b64encode(log.read_bytes()).decode("ascii")
                 self.client.add_evidence(run_id, log.name, "text/html", data)
         self.log(f"Evidence: a Robot log attached to each of the {len(tests)} test runs")
+
+    def wait_for_test_runs(self, execution_issue_id, issues):
+        """The Test Execution's runs, as {test issue id: run id}, once Xray has created one for every test.
+        Asking again only reads, so it is safe to repeat."""
+        runs = self.client.find_test_runs(execution_issue_id)
+        for wait in RUN_WAITS:
+            missing = [i["key"] for i in issues if i["issueId"] not in runs]
+            if not missing:
+                return runs
+            self.log(f"Xray has not created the test runs for {len(missing)} tests yet: asking again in {wait} s")
+            time.sleep(wait)
+            runs = self.client.find_test_runs(execution_issue_id)
+        missing = [i["key"] for i in issues if i["issueId"] not in runs]
+        if missing:
+            raise ValueError(f"Xray has not created test runs for {', '.join(missing)} in the new Test Execution "
+                             f"{sum(RUN_WAITS)} s after the import: the results are in Xray, but without the "
+                             "per-test logs and report attachments")
+        return runs
 
     def attach_reports(self, results_dir, exec_key):
         """The run's full Robot report, log and output.xml on the Test Execution issue."""
