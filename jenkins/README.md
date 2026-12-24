@@ -80,17 +80,28 @@ credentials are needed).
 For each row of the table: New Item → name → **Pipeline** → Pipeline section: **Pipeline script from SCM**,
 Git, `https://github.com/QMultiverse/GKES-lab.git` (no credentials), branch `*/main`, **Script Path** as in the table.
 
-Build each job once with **Build Now**. The first build also registers the parameters (`TEST_PLAN`,
-`TEST_ENVIRONMENT`, `PUBLISH_TO_XRAY`, `STOP_DOCKER`); later builds offer **Build with Parameters**.
+In the same job's **General** section:
+- **Do not allow concurrent builds**: ticked
+- **Discard old builds**: ticked, Max # of builds to keep `30`
+- **This project is parameterized**: add the parameters below
+
+The parameters are configured here in Jenkins, not in the pipeline script: `lab-pipeline.groovy` never calls
+`properties()`, which would overwrite them.
 
 ## Parameters
 
-| Parameter | Default | Meaning |
-|---|---|---|
-| `TEST_PLAN` | `Regression` | Test Plan name. Use one per release or sprint, e.g. `Regression - Sprint 1` |
-| `TEST_ENVIRONMENT` | `jenkins` | Xray test environment on the Test Execution |
-| `PUBLISH_TO_XRAY` | on | Turn off to run the tests without publishing |
-| `STOP_DOCKER` | on | Turn off to keep the containers running between builds (faster) |
+| Parameter | Type | Default | Meaning |
+|---|---|---|---|
+| `LAB_ENVIRONMENT` | Choice: `squad`, `SI` | the first choice | **Required.** Label for the run: passed to Robot as metadata `Environment` (shown in the report) and as `${LAB_ENVIRONMENT}`, and set as the Xray Test Environment. It must exist in Xray, or the publish fails |
+| `TEST_PLAN` | String | `Regression` | Test Plan name: reused if one with this exact name exists, created if not. Use one per release or sprint, e.g. `Regression - Sprint 1` |
+| `PUBLISH_TO_XRAY` | Boolean | ticked | Untick to run the tests without publishing |
+| `STOP_DOCKER` | Boolean | ticked | Untick to keep the containers running between builds (faster) |
+
+Only `LAB_ENVIRONMENT` must be defined: the build stops at once if it is missing. The others fall back to the
+defaults above. A Choice parameter lists the default first; put the job's usual environment first. Use a
+String parameter instead if you need free text.
+
+The build's name shows the environment (e.g. `#3 squad`), and its description the Xray Test Execution.
 
 ## Linking a Robot test to a specific Xray test
 Tests are matched to their Xray Test by a label the publisher adds (`rf-<suite file>-<test name>-<hash>`), so
