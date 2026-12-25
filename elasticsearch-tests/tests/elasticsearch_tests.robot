@@ -238,32 +238,32 @@ TC010: Performance Test - Multiple Ingestions
 
 TC011: Plain HTTP Is Refused
     [Documentation]    Elasticsearch only speaks HTTPS: a plain http:// request does not get through
-    [Tags]    security    tls    es
+    [Tags]    SCRUM-105    security    tls    es
     Elasticsearch Request Should Be Refused    plain http    ${ES_HOST}    ${ES_PORT}
 
 TC012: Request Without Credentials Is Refused
     [Documentation]    Every request needs a username and password: without them Elasticsearch answers 401
-    [Tags]    security    authentication    es
+    [Tags]    SCRUM-106    security    authentication    es
     Elasticsearch Request Should Be Refused    no credentials    ${ES_HOST}    ${ES_PORT}
 
 TC013: Wrong Password Is Refused
     [Documentation]    The robot-tests user with a wrong password gets 401
-    [Tags]    security    authentication    es
+    [Tags]    SCRUM-107    security    authentication    es
     Elasticsearch Request Should Be Refused    wrong password    ${ES_HOST}    ${ES_PORT}
 
 TC014: Server Certificate From Another CA Is Not Trusted
     [Documentation]    The client checks Elasticsearch's certificate: signed by another CA, the connection fails
-    [Tags]    security    tls    es
+    [Tags]    SCRUM-108    security    tls    es
     Elasticsearch Request Should Be Refused    untrusted server certificate    ${ES_HOST}    ${ES_PORT}
 
 TC015: Tests User Cannot Write The Consumer's Indexes
     [Documentation]    robot-tests may only read kafka-messages-*: writing there is forbidden (403)
-    [Tags]    security    authorization    es
+    [Tags]    SCRUM-109    security    authorization    es
     Elasticsearch Request Should Be Refused    write to the consumer index    ${ES_HOST}    ${ES_PORT}
 
 TC016: Tests User Cannot Delete The Consumer's Indexes
     [Documentation]    robot-tests may not delete kafka-messages-* indexes (403)
-    [Tags]    security    authorization    es
+    [Tags]    SCRUM-110    security    authorization    es
     Elasticsearch Request Should Be Refused    delete the consumer index    ${ES_HOST}    ${ES_PORT}
 
 *** Keywords ***
