@@ -172,8 +172,8 @@ TC008: Test Index Existence Check
     ${exists}=    Index Exists    ${TEST_INDEX}
     Should Be True    ${exists}    message=Index should exist after creation
     
-    # Test with non-existent index
-    ${random_index}=    Set Variable    non-existent-index-12345
+    # Test with non-existent index (a name robot-tests may look at: other names are forbidden, 403)
+    ${random_index}=    Set Variable    test-employee-index-non-existent-12345
     ${exists}=    Index Exists    ${random_index}
     Should Not Be True    ${exists}    message=Random index should not exist
 
@@ -235,6 +235,36 @@ TC010: Performance Test - Multiple Ingestions
     DataFrame Should Contain Rows    ${df}    15
     
     Log    Performance test completed: ${total_count} total records
+
+TC011: Plain HTTP Is Refused
+    [Documentation]    Elasticsearch only speaks HTTPS: a plain http:// request does not get through
+    [Tags]    security    tls    es
+    Elasticsearch Request Should Be Refused    plain http    ${ES_HOST}    ${ES_PORT}
+
+TC012: Request Without Credentials Is Refused
+    [Documentation]    Every request needs a username and password: without them Elasticsearch answers 401
+    [Tags]    security    authentication    es
+    Elasticsearch Request Should Be Refused    no credentials    ${ES_HOST}    ${ES_PORT}
+
+TC013: Wrong Password Is Refused
+    [Documentation]    The robot-tests user with a wrong password gets 401
+    [Tags]    security    authentication    es
+    Elasticsearch Request Should Be Refused    wrong password    ${ES_HOST}    ${ES_PORT}
+
+TC014: Server Certificate From Another CA Is Not Trusted
+    [Documentation]    The client checks Elasticsearch's certificate: signed by another CA, the connection fails
+    [Tags]    security    tls    es
+    Elasticsearch Request Should Be Refused    untrusted server certificate    ${ES_HOST}    ${ES_PORT}
+
+TC015: Tests User Cannot Write The Consumer's Indexes
+    [Documentation]    robot-tests may only read kafka-messages-*: writing there is forbidden (403)
+    [Tags]    security    authorization    es
+    Elasticsearch Request Should Be Refused    write to the consumer index    ${ES_HOST}    ${ES_PORT}
+
+TC016: Tests User Cannot Delete The Consumer's Indexes
+    [Documentation]    robot-tests may not delete kafka-messages-* indexes (403)
+    [Tags]    security    authorization    es
+    Elasticsearch Request Should Be Refused    delete the consumer index    ${ES_HOST}    ${ES_PORT}
 
 *** Keywords ***
 Use Own Test Index

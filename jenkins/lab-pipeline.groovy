@@ -49,7 +49,7 @@ def run(Map cfg) {
     // One suite: its own report. Several: run.ps1 combine merges them into results/all.
     String report = suites.size() == 1 ? "results/${suites[0]}" : 'results/all'
 
-    withEnv(buildEnv) {
+    withEnv(buildEnv) { withLabSecrets {
         try {
             stage('Setup') {
                 // Results from an earlier build must never be published as this build's
@@ -164,6 +164,15 @@ def run(Map cfg) {
                 }
             }
         }
+    } }
+}
+
+// The lab passwords (security/lab_secrets.py) for run.ps1: the lab-secrets credential, a Secret file holding a copy
+// of the secrets file (see jenkins/README.md). run.ps1 finds it through LAB_SECRETS_FILE and hands the passwords to
+// the containers and the Robot tests; Jenkins deletes its copy when the block ends. No password is ever printed.
+def withLabSecrets(Closure body) {
+    withCredentials([file(credentialsId: 'lab-secrets', variable: 'LAB_SECRETS_FILE')]) {
+        body()
     }
 }
 
@@ -285,6 +294,7 @@ def healthStatus() {
 def healthcheck() {
     currentBuild.displayName = "#${currentBuild.number}"
     int rc = 0
+    withLabSecrets {
     try {
         stage('Setup') {
             powershell '''
@@ -330,6 +340,7 @@ def healthcheck() {
                 echo 'STOP_DOCKER is off: the stack stays up for the next run'
             }
         }
+    }
     }
 }
 

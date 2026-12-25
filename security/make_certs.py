@@ -35,9 +35,11 @@ RENEW_BEFORE_DAYS = 30
 ORGANISATION = "GKES lab"
 
 # The certificates signed by the lab CA. Servers list the names clients use to reach them (checked by every
-# client); clients are identified by their common name. Later steps add Kafka and Elasticsearch here.
+# client); clients are identified by their common name. A later step adds Kafka here.
 CERTS = {
     "grpc-server": {"kind": "server", "dns": ["localhost"], "ips": ["127.0.0.1", "::1"]},
+    # Elasticsearch: "elasticsearch" for the containers (the Java consumer), localhost for the Robot tests
+    "elasticsearch": {"kind": "server", "dns": ["elasticsearch", "localhost"], "ips": ["127.0.0.1", "::1"]},
     "robot-tests": {"kind": "client"},
 }
 UNTRUSTED_DIR = "untrusted"

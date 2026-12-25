@@ -102,6 +102,19 @@ Global environment variables (Manage Jenkins → System → Global properties �
 
 Both credentials and `JIRA_BASE_URL` are required: the publish stops before sending anything if one is missing.
 
+### 3b. The lab passwords
+
+Elasticsearch needs passwords (see `elasticsearch-tests/README.md`). They come from the lab secrets file:
+
+1. On this PC, once: `.\run.ps1 secrets`. It makes `%USERPROFILE%\.lab\secrets.json` with random passwords
+   (nothing is printed).
+2. Manage Jenkins → Credentials → System → Global → **Add credentials** → Kind **Secret file**, ID
+   **`lab-secrets`**, File: that `secrets.json`.
+
+Every job, the health check included, needs it: a build without it stops at once with "lab-secrets" not found.
+Use the same file as your local runs: Jenkins and local runs share the Docker containers on this PC. To change
+the passwords, edit or delete the file, run `.\run.ps1 secrets`, and upload it again.
+
 ### Xray project setup
 - A test type named **`Robot`** of kind **Unstructured** (Xray project settings → Test Types)
 - The Test Environments used by `LAB_ENVIRONMENT` (`squad`, `SI`). Xray's results import does not create them;

@@ -48,12 +48,13 @@ Other useful commands:
 | Service | Address on your computer | Docker group | Notes |
 |---|---|---|---|
 | Kafka | `localhost:9092` | kafka, all | KRaft mode, no Zookeeper. Containers use `kafka:29092` |
-| Elasticsearch | http://localhost:9200 | es, kafka, all | 8.17, single node, security off |
+| Elasticsearch | https://localhost:9200 | es, kafka, all | 8.17, single node, HTTPS and passwords ([details](../elasticsearch-tests/README.md#security)) |
 | Java consumer | (no port) | kafka, all | container `lab-kafka-consumer`; `.\run.ps1 logs kafka-consumer` |
-| Kibana | http://localhost:5601 | all | |
+| Kibana | http://localhost:5601 | all | not yet set up for the secured Elasticsearch |
 | Kafka UI | http://localhost:8081 | all | 8081 because 8080 is often taken |
 
-When the group starts, a one-off `kafka-init` container creates the topics: `employee-events` (3 partitions),
+When the group starts, a one-off `es-init` container creates the Elasticsearch users, and a one-off `kafka-init`
+container creates the topics: `employee-events` (3 partitions),
 `system-logs`, `user-actions` and `grpc-employee-events` (1 partition each).
 
 ## What the Java consumer does
@@ -66,10 +67,15 @@ topics as consumer group `kafka-es-consumer` and writes each message to the inde
 | Class | Role |
 |---|---|
 | `App` | reads the settings, waits for Elasticsearch, starts the loop, stops cleanly on shutdown |
-| `Settings` | environment variables: `KAFKA_BOOTSTRAP_SERVERS`, `ELASTICSEARCH_URL`, `KAFKA_TOPICS`, `KAFKA_GROUP_ID` |
+| `Settings` | environment variables: `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_TOPICS`, `KAFKA_GROUP_ID`, `ELASTICSEARCH_URL`, `ELASTICSEARCH_CA_CERT`, `ELASTICSEARCH_USERNAME`, `ELASTICSEARCH_PASSWORD` (never logged) |
 | `KafkaToElasticsearch` | poll a batch, transform, bulk-index, then commit the offsets |
 | `EventTransformer` | message to document: the fields below, index name, document id (unit tested) |
-| `ElasticsearchBulkWriter` | one `_bulk` request per batch; decides retry or reject from the response (unit tested) |
+| `ElasticsearchBulkWriter` | one `_bulk` request per batch over HTTPS, as user `kafka-consumer`; decides retry or reject from the response (unit tested) |
+
+**Connecting to the secured Elasticsearch.** The consumer trusts only the lab CA (`ELASTICSEARCH_CA_CERT`,
+mounted read-only from `certs/ca.crt`): it builds an `SSLContext` from that PEM file, and Java's HTTP client
+also checks the certificate is for `elasticsearch`. Every request carries the `kafka-consumer` user's
+credentials (HTTP Basic). If Elasticsearch refuses them, the log says so ("refuses user 'kafka-consumer'").
 
 Delivery is **at least once**: offsets are committed only after Elasticsearch accepted the batch. If
 Elasticsearch is down or busy, the consumer goes back to the batch's first offsets and retries with a growing
@@ -128,8 +134,8 @@ much faster: each process has to start Robot and connect first.
   with `@timestamp` as the time field.
 - **Elasticsearch directly**:
   ```powershell
-  curl.exe "http://localhost:9200/_cat/indices/kafka-messages-*?v"
-  curl.exe "http://localhost:9200/kafka-messages-employee-events-*/_search?pretty&size=5"
+  curl.exe --ssl-no-revoke --cacert certs\ca.crt -u "robot-tests:$((Get-Content $env:USERPROFILE\.lab\secrets.json | ConvertFrom-Json).es_tests_password)" `
+      "https://localhost:9200/_cat/indices/kafka-messages-*?v"
   ```
 - **Kafka from the command line**:
   ```powershell
@@ -149,7 +155,9 @@ much faster: each process has to start Robot and connect first.
 2. Is it indexing? `.\run.ps1 logs kafka-consumer` prints "Indexed N of N messages" per batch, and any
    skipped or retried batch.
 3. Did the message reach Kafka? Use the console consumer above.
-4. Is the index there? `curl.exe "http://localhost:9200/_cat/indices/kafka-messages-*?v"`
+4. Is the index there? See *Elasticsearch directly* above.
+5. Can the consumer log in? `.\run.ps1 logs kafka-consumer` says "refuses user 'kafka-consumer'" if not:
+   `.\run.ps1 up kafka` sets the passwords again.
 
 The first messages after startup can take a few seconds while the consumer joins its consumer group.
 

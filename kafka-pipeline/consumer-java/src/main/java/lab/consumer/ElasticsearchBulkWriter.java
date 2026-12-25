@@ -4,6 +4,8 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -11,25 +13,89 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 
 /**
  * Writes documents to Elasticsearch with one _bulk request per batch, over Java's built-in HTTP client.
  * The outcome says whether the batch must be retried (Elasticsearch busy or failing) or which documents
  * Elasticsearch refused for good (e.g. a field of the wrong type), which are logged and skipped.
+ *
+ * Secured Elasticsearch: HTTPS, trusting only the given CA certificate (Java's HTTP client also checks the
+ * certificate is for the host in the URL), and the username and password on every request (HTTP Basic).
  */
 public final class ElasticsearchBulkWriter {
 
     private final String baseUrl;
     private final ObjectMapper json;
     private final HttpClient http;
+    private final String authorization;  // "Basic ..." or null: never logged
 
+    /** Without credentials, trusting Java's own CAs (local runs and tests). */
     public ElasticsearchBulkWriter(String baseUrl, ObjectMapper json) {
+        this(baseUrl, null, null, null, json);
+    }
+
+    /** username null: no credentials. caCert null: Java's own trusted CAs. */
+    public ElasticsearchBulkWriter(String baseUrl, String username, String password, Path caCert, ObjectMapper json) {
         this.baseUrl = baseUrl;
         this.json = json;
-        this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        this.authorization = username == null ? null : basicAuthorization(username, password);
+        HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5));
+        if (caCert != null) {
+            builder.sslContext(trusting(caCert));
+        }
+        this.http = builder.build();
+    }
+
+    public static ElasticsearchBulkWriter from(Settings settings, ObjectMapper json) {
+        return new ElasticsearchBulkWriter(settings.elasticsearchUrl(), settings.elasticsearchUsername(),
+                settings.elasticsearchPassword(), settings.elasticsearchCaCert(), json);
+    }
+
+    /** The value of the Authorization header for HTTP Basic authentication. */
+    static String basicAuthorization(String username, String password) {
+        String pair = username + ":" + (password == null ? "" : password);
+        return "Basic " + Base64.getEncoder().encodeToString(pair.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** TLS that trusts only the certificate(s) in the PEM file: the lab CA. */
+    static SSLContext trusting(Path caPem) {
+        try (InputStream in = Files.newInputStream(caPem)) {
+            KeyStore trusted = KeyStore.getInstance(KeyStore.getDefaultType());
+            trusted.load(null, null);
+            int i = 0;
+            for (Certificate ca : CertificateFactory.getInstance("X.509").generateCertificates(in)) {
+                trusted.setCertificateEntry("ca-" + i++, ca);
+            }
+            if (i == 0) {
+                throw new IllegalStateException("No certificate in " + caPem);
+            }
+            TrustManagerFactory trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            trust.init(trusted);
+            SSLContext tls = SSLContext.getInstance("TLS");
+            tls.init(null, trust.getTrustManagers(), null);
+            return tls;
+        } catch (IOException | GeneralSecurityException e) {
+            throw new IllegalStateException("Could not load the CA certificate " + caPem + ": " + e.getMessage(), e);
+        }
+    }
+
+    /** A request to the path, with the credentials when there are any. */
+    private HttpRequest.Builder request(String path, Duration timeout) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path)).timeout(timeout);
+        if (authorization != null) {
+            builder.header("Authorization", authorization);
+        }
+        return builder;
     }
 
     /** A document Elasticsearch refused and that a retry would not fix. */
@@ -46,19 +112,23 @@ public final class ElasticsearchBulkWriter {
         }
     }
 
-    /** True once Elasticsearch answers. */
-    public boolean isReachable() {
+    /** Elasticsearch's answer to GET /: 200 once it is up and accepts the credentials (401: it refuses them);
+     * -1 when it cannot be reached (including a TLS handshake that fails). */
+    public int probe() {
         try {
-            HttpResponse<Void> response = http.send(
-                    HttpRequest.newBuilder(URI.create(baseUrl + "/")).timeout(Duration.ofSeconds(5)).GET().build(),
-                    HttpResponse.BodyHandlers.discarding());
-            return response.statusCode() == 200;
+            return http.send(request("/", Duration.ofSeconds(5)).GET().build(),
+                    HttpResponse.BodyHandlers.discarding()).statusCode();
         } catch (IOException e) {
-            return false;
+            return -1;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return false;
+            return -1;
         }
+    }
+
+    /** True once Elasticsearch answers and accepts the credentials. */
+    public boolean isReachable() {
+        return probe() == 200;
     }
 
     public static final String TEMPLATE_NAME = "kafka-messages";
@@ -80,8 +150,7 @@ public final class ElasticsearchBulkWriter {
      * fields mapped from the start (not guessed from the first document). True when Elasticsearch accepted it.
      */
     public boolean putIndexTemplate() {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/_index_template/" + TEMPLATE_NAME))
-                .timeout(Duration.ofSeconds(10))
+        HttpRequest request = request("/_index_template/" + TEMPLATE_NAME, Duration.ofSeconds(10))
                 .header("Content-Type", "application/json")
                 .PUT(HttpRequest.BodyPublishers.ofString(indexTemplate()))
                 .build();
@@ -102,8 +171,7 @@ public final class ElasticsearchBulkWriter {
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("Could not serialise a document", e);
         }
-        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/_bulk"))
-                .timeout(Duration.ofSeconds(30))
+        HttpRequest request = request("/_bulk", Duration.ofSeconds(30))
                 .header("Content-Type", "application/x-ndjson")
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();

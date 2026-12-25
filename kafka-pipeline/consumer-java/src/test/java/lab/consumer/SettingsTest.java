@@ -1,0 +1,45 @@
+package lab.consumer;
+
+import org.junit.jupiter.api.Test;
+
+import java.nio.file.Path;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class SettingsTest {
+
+    @Test
+    void elasticsearchConnectionComesFromTheEnvironment() {
+        Settings settings = Settings.from(Map.of(
+                "ELASTICSEARCH_URL", "https://elasticsearch:9200/",
+                "ELASTICSEARCH_USERNAME", "kafka-consumer",
+                "ELASTICSEARCH_PASSWORD", "s3cret-value",
+                "ELASTICSEARCH_CA_CERT", "/certs/ca.crt"));
+        assertEquals("https://elasticsearch:9200", settings.elasticsearchUrl());
+        assertEquals("kafka-consumer", settings.elasticsearchUsername());
+        assertEquals("s3cret-value", settings.elasticsearchPassword());
+        assertEquals(Path.of("/certs/ca.crt"), settings.elasticsearchCaCert());
+    }
+
+    @Test
+    void withoutThemThereAreNoCredentialsAndNoOwnCa() {
+        Settings settings = Settings.from(Map.of("ELASTICSEARCH_USERNAME", " "));
+        assertEquals("http://localhost:9200", settings.elasticsearchUrl());
+        assertNull(settings.elasticsearchUsername());
+        assertNull(settings.elasticsearchPassword());
+        assertNull(settings.elasticsearchCaCert());
+    }
+
+    @Test
+    void toStringNeverShowsThePassword() {
+        String shown = Settings.from(Map.of("ELASTICSEARCH_USERNAME", "kafka-consumer",
+                "ELASTICSEARCH_PASSWORD", "s3cret-value")).toString();
+        assertFalse(shown.contains("s3cret-value"), shown);
+        assertTrue(shown.contains("elasticsearchPassword=***"), shown);
+        assertTrue(shown.contains("kafka-consumer"), shown);
+    }
+}

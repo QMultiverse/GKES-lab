@@ -19,9 +19,16 @@ public final class App {
         Files.deleteIfExists(settings.readyFile());
 
         ObjectMapper json = new ObjectMapper();
-        ElasticsearchBulkWriter writer = new ElasticsearchBulkWriter(settings.elasticsearchUrl(), json);
-        while (!writer.isReachable()) {
-            log.info("Waiting for Elasticsearch at {}", settings.elasticsearchUrl());
+        log.info("Starting with {}", settings);  // Settings.toString hides the password
+        ElasticsearchBulkWriter writer = ElasticsearchBulkWriter.from(settings, json);
+        for (int status = writer.probe(); status != 200; status = writer.probe()) {
+            if (status == 401 || status == 403) {
+                log.error("Elasticsearch at {} refuses user '{}' (HTTP {}): check ELASTICSEARCH_USERNAME and "
+                        + "ELASTICSEARCH_PASSWORD", settings.elasticsearchUrl(), settings.elasticsearchUsername(), status);
+            } else {
+                log.info("Waiting for Elasticsearch at {}{}", settings.elasticsearchUrl(),
+                        status == -1 ? "" : " (HTTP " + status + ")");
+            }
             Thread.sleep(2_000);
         }
         while (!writer.putIndexTemplate()) {

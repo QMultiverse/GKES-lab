@@ -4,6 +4,10 @@
 #   all    everything above plus Kibana and Kafka UI (heavier on memory)
 # The gRPC service needs none of this: it runs as a plain Python process (see run.ps1).
 # Memory limits are kept small on purpose; raise ES_JAVA_OPTS if Elasticsearch runs short.
+#
+# Elasticsearch is secured: HTTPS only (certs/, made by ".\run.ps1 certs") and a password for every request.
+# The passwords come from environment variables that run.ps1 sets from the lab secrets file (".\run.ps1 secrets",
+# outside the repository): start the stack through run.ps1, not with "docker compose up" on its own.
 
 name: grpc-kafka-elasticsearch-lab
 
@@ -14,14 +18,25 @@ services:
     profiles: ["es", "kafka", "all"]
     environment:
       discovery.type: single-node
-      xpack.security.enabled: "false"
+      xpack.security.enabled: "true"
+      # HTTPS with the lab certificate; single node, so no node-to-node (transport) TLS is needed
+      xpack.security.http.ssl.enabled: "true"
+      xpack.security.http.ssl.key: certs/elasticsearch.key
+      xpack.security.http.ssl.certificate: certs/elasticsearch.crt
+      xpack.security.http.ssl.certificate_authorities: certs/ca.crt
+      xpack.security.transport.ssl.enabled: "false"
+      # The built-in superuser's password: only es-init and the health check below use it
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:-}
       ES_JAVA_OPTS: "-Xms512m -Xmx512m"
     ports:
       - "9200:9200"
     volumes:
       - es-data:/usr/share/elasticsearch/data
+      - ./certs/elasticsearch.crt:/usr/share/elasticsearch/config/certs/elasticsearch.crt:ro
+      - ./certs/elasticsearch.key:/usr/share/elasticsearch/config/certs/elasticsearch.key:ro
+      - ./certs/ca.crt:/usr/share/elasticsearch/config/certs/ca.crt:ro
     healthcheck:
-      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      test: ["CMD-SHELL", "curl -s --cacert config/certs/ca.crt -u \"elastic:$$ELASTIC_PASSWORD\" https://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
       interval: 10s
       timeout: 5s
       retries: 30
@@ -80,6 +95,42 @@ services:
       KAFKA_HEAP_OPTS: "-Xmx128m"
     restart: "no"
 
+  # One-off: creates the Elasticsearch roles and users, each allowed only what it needs (and sets their passwords
+  # again on every start, so they always match the secrets file):
+  #   kafka-consumer  write kafka-messages-* and put its index template          (the Java consumer)
+  #   robot-tests     everything on test-employee-index*, read kafka-messages-*  (the Robot tests)
+  es-init:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+    container_name: lab-es-init
+    profiles: ["es", "kafka", "all"]
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        put() {
+          code=$$(curl -s -o /tmp/answer -w '%{http_code}' --cacert /certs/ca.crt -u "elastic:$$ELASTIC_PASSWORD" \
+            -X PUT -H 'Content-Type: application/json' "https://elasticsearch:9200/_security/$$1" -d "$$2")
+          if [ "$$code" != 200 ]; then echo "PUT $$1 failed: HTTP $$code"; cat /tmp/answer; echo; exit 1; fi
+          echo "PUT $$1: ok"
+        }
+        put role/lab_consumer '{"cluster": ["monitor", "manage_index_templates"],
+          "indices": [{"names": ["kafka-messages-*"], "privileges": ["create_index", "write", "auto_configure"]}]}'
+        put role/lab_tests '{"cluster": ["monitor"],
+          "indices": [{"names": ["test-employee-index*"], "privileges": ["all"]},
+                      {"names": ["kafka-messages-*"], "privileges": ["read", "view_index_metadata", "maintenance"]}]}'
+        put user/kafka-consumer "{\"password\": \"$$ES_CONSUMER_PASSWORD\", \"roles\": [\"lab_consumer\"]}"
+        put user/robot-tests "{\"password\": \"$$ES_TESTS_PASSWORD\", \"roles\": [\"lab_tests\"]}"
+    environment:
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:-}
+      ES_CONSUMER_PASSWORD: ${ES_CONSUMER_PASSWORD:-}
+      ES_TESTS_PASSWORD: ${ES_TESTS_PASSWORD:-}
+    volumes:
+      - ./certs/ca.crt:/certs/ca.crt:ro
+    restart: "no"
+
   # Reads the Kafka topics and writes them to Elasticsearch: the Java service in kafka-pipeline/consumer-java
   # (built here from its Dockerfile; healthy once Kafka has assigned it its partitions).
   kafka-consumer:
@@ -90,12 +141,18 @@ services:
     depends_on:
       kafka-init:
         condition: service_completed_successfully
-      elasticsearch:
-        condition: service_healthy
+      es-init:
+        condition: service_completed_successfully
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
-      ELASTICSEARCH_URL: http://elasticsearch:9200
       KAFKA_GROUP_ID: kafka-es-consumer
+      # HTTPS, checking Elasticsearch's certificate against the lab CA, as user kafka-consumer
+      ELASTICSEARCH_URL: https://elasticsearch:9200
+      ELASTICSEARCH_CA_CERT: /certs/ca.crt
+      ELASTICSEARCH_USERNAME: kafka-consumer
+      ELASTICSEARCH_PASSWORD: ${ES_CONSUMER_PASSWORD:-}
+    volumes:
+      - ./certs/ca.crt:/certs/ca.crt:ro
 
   kibana:
     image: docker.elastic.co/kibana/kibana:8.17.0

@@ -1,14 +1,27 @@
 """
 Elasticsearch Library for Robot Framework
 Handles connection, data retrieval, and data ingestion using pandas
+
+Elasticsearch is secured: HTTPS with the lab CA, and the robot-tests user (security/clients.py).
 """
 
+import logging
+import os
+import sys
+
 import pandas as pd
-from elasticsearch import Elasticsearch
+from elastic_transport import ConnectionError as TransportConnectionError, TlsError
+from elasticsearch import AuthenticationException, AuthorizationException, Elasticsearch
 from elasticsearch.helpers import bulk
 from robot.api import logger
 from typing import List, Dict, Any
 import json
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
+from security.clients import CERT_DIR, elasticsearch_options  # noqa: E402
+
+# An index name in the consumer's kafka-messages-* space: robot-tests may read there, never write or delete
+CONSUMER_INDEX = 'kafka-messages-security-check'
 
 
 class ElasticsearchLibrary:
@@ -42,7 +55,7 @@ class ElasticsearchLibrary:
         self.port = port
         
         try:
-            self.es_client = Elasticsearch([f"http://{host}:{port}"])
+            self.es_client = Elasticsearch(**elasticsearch_options(host, port))
             
             # Verify connection
             if self.es_client.ping():
@@ -59,6 +72,55 @@ class ElasticsearchLibrary:
             self.log_both(f"ERROR: Failed to connect to Elasticsearch: {str(e)}")
             raise
     
+    def elasticsearch_request_should_be_refused(self, request, host='localhost', port=9200):
+        """
+        Makes one request of the given kind on a separate connection and checks Elasticsearch, or the client's
+        certificate check, refuses it. Returns the error. The connection of Connect To Elasticsearch is not used.
+
+        request: plain http | no credentials | wrong password | untrusted server certificate |
+                 write to the consumer index | delete the consumer index
+
+        Example:
+            | Elasticsearch Request Should Be Refused | no credentials |
+        """
+        cases = {
+            # (connection options, what to do, the error expected)
+            'plain http': ({'scheme': 'http', 'credentials': False}, 'info', TransportConnectionError),
+            'no credentials': ({'credentials': False}, 'info', AuthenticationException),
+            'wrong password': ({'password': 'not-the-password'}, 'info', AuthenticationException),
+            'untrusted server certificate': ({'ca_cert': CERT_DIR / 'untrusted' / 'ca.crt'}, 'info', TlsError),
+            'write to the consumer index': ({}, 'write', AuthorizationException),
+            'delete the consumer index': ({}, 'delete', AuthorizationException),
+        }
+        if request not in cases:
+            raise ValueError(f"Unknown request '{request}': use {', '.join(cases)}")
+        options, action, expected = cases[request]
+        client = Elasticsearch(**elasticsearch_options(host, port, **options), max_retries=0)
+        # The client warns about a failing node: expected here, so not shown as a Robot warning
+        node_pool = logging.getLogger('elastic_transport.node_pool')
+        level = node_pool.level
+        node_pool.setLevel(logging.ERROR)
+        try:
+            if action == 'info':
+                client.info()
+            elif action == 'write':
+                client.index(index=CONSUMER_INDEX, document={'written_by': 'robot-tests'})
+            else:
+                # A name that does not exist: allowed would give 404, so 403 shows the permission is missing
+                client.indices.delete(index=CONSUMER_INDEX)
+        except expected as e:
+            status = getattr(e, 'status_code', None) or getattr(getattr(e, 'meta', None), 'status', None)
+            summary = f"{type(e).__name__}" + (f" (HTTP {status})" if isinstance(status, int) else "")
+            self.log_both(f"Refused as expected ({request}): {summary}")
+            logger.info(f"Details: {e}")
+            return summary
+        except Exception as e:
+            raise AssertionError(f"Expected {expected.__name__} for '{request}', got {type(e).__name__}: {e}")
+        finally:
+            node_pool.setLevel(level)
+            client.close()
+        raise AssertionError(f"Elasticsearch accepted the request: {request}")
+
     def disconnect_from_elasticsearch(self):
         """
         Disconnect from Elasticsearch cluster

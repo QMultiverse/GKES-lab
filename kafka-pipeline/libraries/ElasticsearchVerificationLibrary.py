@@ -1,11 +1,19 @@
 """
 Elasticsearch Verification Library for Robot Framework
 Used to verify that Kafka messages made it to Elasticsearch via the Java consumer
+
+Elasticsearch is secured: HTTPS with the lab CA, and the robot-tests user (security/clients.py).
 """
+
+import os
+import sys
 
 from elasticsearch import Elasticsearch
 from robot.api import logger
 import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
+from security.clients import elasticsearch_options  # noqa: E402
 
 
 class ElasticsearchVerificationLibrary:
@@ -34,7 +42,7 @@ class ElasticsearchVerificationLibrary:
             | Connect To Elasticsearch | localhost | 9200 |
         """
         try:
-            self.es_client = Elasticsearch([f"http://{host}:{port}"])
+            self.es_client = Elasticsearch(**elasticsearch_options(host, port))
             
             if self.es_client.ping():
                 info = self.es_client.info()
