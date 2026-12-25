@@ -1,15 +1,50 @@
 """
 Kafka Library for Robot Framework
 Provides keywords for Kafka producer and consumer operations
+
+Kafka is secured (security/clients.py): TLS with the robot-tests client certificate, permissions per
+certificate, and every message this library produces is signed (HMAC-SHA256 headers), as the Java consumer
+requires. Messages with a missing or wrong signature go to the dead-letter topic instead of Elasticsearch.
 """
 
-from kafka import KafkaProducer, KafkaConsumer, KafkaAdminClient
+import os
+import sys
+
+from kafka import KafkaProducer, KafkaConsumer, KafkaAdminClient, TopicPartition
 from kafka.admin import NewTopic
-from kafka.errors import KafkaError
+from kafka.errors import KafkaConfigurationError, KafkaError
 from robot.api import logger
 import json
 import time
 from typing import List, Dict, Any
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
+from security.clients import CERT_DIR, kafka_options, sign_message  # noqa: E402
+
+DEAD_LETTER_TOPIC = 'pipeline-dead-letter'
+
+# The connections the broker must refuse (keyword "Kafka Connection Should Be Refused"): kafka_options for each
+REFUSED_CONNECTIONS = {
+    'plain text': {'tls': False},
+    'no client certificate': {'client': None},
+    'untrusted client certificate': {'cert_dir': CERT_DIR / 'untrusted'},
+}
+
+# What the permissions must deny (keyword "Kafka Operation Should Be Denied"): (certificate, action, topic)
+DENIED_OPERATIONS = {
+    'consumer certificate writes': ('kafka-consumer', 'write', 'employee-events'),
+    'grpc service certificate reads': ('grpc-service', 'read', 'grpc-employee-events'),
+    'tests write the grpc service topic': ('robot-tests', 'write', 'grpc-employee-events'),
+}
+
+
+def _bytes(value):
+    """A message value as sent: dicts and lists as JSON, text as UTF-8."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, str):
+        return value.encode('utf-8')
+    return json.dumps(value).encode('utf-8')
 
 
 class KafkaLibrary:
@@ -45,18 +80,19 @@ class KafkaLibrary:
             # Create admin client
             self.admin_client = KafkaAdminClient(
                 bootstrap_servers=bootstrap_servers,
-                client_id='robot-framework-admin'
+                client_id='robot-framework-admin',
+                **kafka_options()
             )
-            
-            # Create producer
+
+            # Create producer: no serializers, the library turns key and value into bytes itself, because the
+            # signature covers exactly the bytes sent
             self.producer = KafkaProducer(
                 bootstrap_servers=bootstrap_servers,
-                value_serializer=lambda v: json.dumps(v).encode('utf-8'),
-                key_serializer=lambda k: k.encode('utf-8') if k else None,
                 acks='all',
-                retries=3
+                retries=3,
+                **kafka_options()
             )
-            
+
             self.log_both(f"Successfully connected to Kafka at {bootstrap_servers}")
             
         except Exception as e:
@@ -179,9 +215,9 @@ class KafkaLibrary:
             raise Exception("Not connected to Kafka. Call 'Connect To Kafka' first.")
         
         try:
-            future = self.producer.send(topic, value=message, key=key)
+            future = self._send_signed(topic, message, key)
             record_metadata = future.get(timeout=10)
-            
+
             self.log_both(
                 f"Produced message to topic '{topic}' "
                 f"[partition: {record_metadata.partition}, offset: {record_metadata.offset}]"
@@ -218,9 +254,9 @@ class KafkaLibrary:
         try:
             count = 0
             for message in messages:
-                self.producer.send(topic, value=message)
+                self._send_signed(topic, message)
                 count += 1
-            
+
             self.producer.flush()
             self.log_both(f"Produced {count} messages to topic '{topic}'")
             
@@ -256,9 +292,10 @@ class KafkaLibrary:
                 enable_auto_commit=True,
                 group_id='robot-test-consumer',
                 value_deserializer=lambda m: json.loads(m.decode('utf-8')),
-                consumer_timeout_ms=timeout_ms
+                consumer_timeout_ms=timeout_ms,
+                **kafka_options()
             )
-            
+
             messages = []
             for message in consumer:
                 messages.append({
@@ -282,6 +319,144 @@ class KafkaLibrary:
             self.log_both(f"ERROR: Failed to consume messages: {str(e)}")
             raise
     
+    def _send_signed(self, topic, message, key=None, problem=None):
+        """Sends the message with its signature headers. problem (for the HMAC tests): tampered, unsigned,
+        wrong secret or expired."""
+        value = _bytes(message)
+        key_bytes = key.encode('utf-8') if key else None
+        if problem is None:
+            headers = sign_message(topic, key_bytes, value)
+        elif problem == 'tampered':
+            # Signed, then changed on the way: the signature no longer matches the value
+            headers = sign_message(topic, key_bytes, value)
+            value = value.replace(b'}', b', "tampered": true}', 1) if value.endswith(b'}') else value + b'!'
+        elif problem == 'unsigned':
+            headers = []
+        elif problem == 'wrong secret':
+            headers = sign_message(topic, key_bytes, value, secret='not-the-lab-secret')
+        elif problem == 'expired':
+            # A real signature, but made 10 minutes ago: a replayed message
+            headers = sign_message(topic, key_bytes, value, signed_at=time.time() - 600)
+        else:
+            raise ValueError(f"Unknown problem '{problem}': use tampered, unsigned, wrong secret or expired")
+        return self.producer.send(topic, value=value, key=key_bytes, headers=headers)
+
+    def produce_message_with_signature_problem(self, topic, message, problem):
+        """
+        Produces a message whose signature the Java consumer must reject: tampered | unsigned | wrong secret |
+        expired. The consumer sends it to the dead-letter topic instead of Elasticsearch.
+
+        Example:
+            | Produce Message With Signature Problem | employee-events | ${message} | tampered |
+        """
+        if not self.producer:
+            raise Exception("Not connected to Kafka. Call 'Connect To Kafka' first.")
+        metadata = self._send_signed(topic, message, problem=problem).get(timeout=10)
+        self.log_both(f"Produced a message with a signature problem ({problem}) to '{topic}' "
+                      f"[partition: {metadata.partition}, offset: {metadata.offset}]")
+
+    def wait_for_dead_letter_message(self, test_id, timeout=60):
+        """
+        Waits until the dead-letter topic holds the message with this test_id, and returns it:
+        {'value': the original message, 'reason': why it was rejected, 'original_topic': where it was sent}.
+
+        Example:
+            | ${dead}= | Wait For Dead Letter Message | ${TEST_ID} |
+            | Should Be Equal | ${dead}[reason] | bad-signature |
+        """
+        consumer = KafkaConsumer(bootstrap_servers=self.bootstrap_servers, enable_auto_commit=False,
+                                 group_id=None, consumer_timeout_ms=2000, **kafka_options())
+        try:
+            partitions = [TopicPartition(DEAD_LETTER_TOPIC, p)
+                          for p in (consumer.partitions_for_topic(DEAD_LETTER_TOPIC) or [0])]
+            consumer.assign(partitions)
+            consumer.seek_to_beginning(*partitions)
+            deadline = time.time() + float(timeout)
+            while time.time() < deadline:
+                for record in consumer:
+                    try:
+                        value = json.loads(record.value.decode('utf-8'))
+                    except ValueError:
+                        continue
+                    if isinstance(value, dict) and value.get('test_id') == test_id:
+                        headers = {k: v.decode('utf-8') for k, v in (record.headers or [])}
+                        found = {'value': value, 'reason': headers.get('x-dlq-reason'),
+                                 'original_topic': headers.get('x-original-topic')}
+                        self.log_both(f"Dead-letter message for {test_id}: reason {found['reason']}, "
+                                      f"from {found['original_topic']}")
+                        return found
+            raise AssertionError(f"No message with test_id {test_id} in {DEAD_LETTER_TOPIC} after {timeout} s")
+        finally:
+            consumer.close()
+
+    def kafka_connection_should_be_refused(self, connection, bootstrap_servers='localhost:9092'):
+        """
+        Opens a separate connection of the given kind and checks the broker refuses it.
+
+        connection: plain text | no client certificate | untrusted client certificate
+
+        Example:
+            | Kafka Connection Should Be Refused | no client certificate |
+        """
+        if connection not in REFUSED_CONNECTIONS:
+            raise ValueError(f"Unknown connection '{connection}': use {', '.join(REFUSED_CONNECTIONS)}")
+        options = kafka_options(**REFUSED_CONNECTIONS[connection])  # a missing certificate file fails here, loudly
+        try:
+            admin = KafkaAdminClient(bootstrap_servers=bootstrap_servers, request_timeout_ms=5000,
+                                     bootstrap_timeout_ms=5000, **options)
+        except KafkaConfigurationError:
+            raise  # a mistake in the client's settings, not a refusal: must not pass as one
+        except Exception as e:  # the broker would not talk to it: kafka-python says "Unable to bootstrap"
+            self.log_both(f"Refused as expected ({connection}): {type(e).__name__}: {e}")
+            return type(e).__name__
+        try:
+            topics = admin.list_topics()
+        except Exception as e:
+            self.log_both(f"Refused as expected ({connection}): {type(e).__name__}")
+            return type(e).__name__
+        finally:
+            admin.close()
+        raise AssertionError(f"The broker accepted a connection with {connection} ({len(topics)} topics listed)")
+
+    def kafka_operation_should_be_denied(self, operation, bootstrap_servers='localhost:9092'):
+        """
+        Tries what a certificate is not allowed to do and checks Kafka's permissions deny it.
+
+        operation: consumer certificate writes | grpc service certificate reads | tests write the grpc service topic
+
+        Example:
+            | Kafka Operation Should Be Denied | consumer certificate writes |
+        """
+        if operation not in DENIED_OPERATIONS:
+            raise ValueError(f"Unknown operation '{operation}': use {', '.join(DENIED_OPERATIONS)}")
+        client, action, topic = DENIED_OPERATIONS[operation]
+        options = kafka_options(client)
+        try:
+            if action == 'write':
+                producer = KafkaProducer(bootstrap_servers=bootstrap_servers, max_block_ms=10000, retries=0, **options)
+                try:
+                    value = b'{"written_by": "a certificate without the right"}'
+                    producer.send(topic, value=value, headers=sign_message(topic, None, value)).get(timeout=10)
+                finally:
+                    producer.close(timeout=5)
+            else:
+                consumer = KafkaConsumer(bootstrap_servers=bootstrap_servers, group_id=None,
+                                         consumer_timeout_ms=5000, **options)
+                try:
+                    partition = TopicPartition(topic, 0)
+                    consumer.assign([partition])
+                    consumer.seek_to_beginning(partition)
+                    consumer.poll(timeout_ms=5000, max_records=1)
+                    consumer.poll(timeout_ms=5000, max_records=1)
+                finally:
+                    consumer.close()
+        except KafkaError as e:
+            if 'Authorization' not in type(e).__name__:
+                raise AssertionError(f"Expected an authorization error for '{operation}', got {type(e).__name__}: {e}")
+            self.log_both(f"Denied as expected ({operation}): {type(e).__name__}")
+            return type(e).__name__
+        raise AssertionError(f"Kafka allowed it: {operation} ({client} {action} {topic})")
+
     def get_topic_partitions(self, topic):
         """
         Get number of partitions for a topic

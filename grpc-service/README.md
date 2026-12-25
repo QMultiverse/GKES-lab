@@ -116,6 +116,11 @@ create, update and delete is published as JSON to the `grpc-employee-events` top
 changes it). The event carries `event_type` (`employee_created`, `employee_updated` or `employee_deleted`)
 and the employee's fields. The Java consumer (kafka-pipeline/consumer-java) indexes the events in `kafka-messages-grpc-employee-events-<date>`.
 
+Kafka is secured: the publisher connects with TLS and the service's own client certificate
+(`certs/grpc-service.crt`), which Kafka allows to write this topic only, and signs every event with HMAC
+(`security/clients.py`; the secret is `kafka_hmac_key` in the lab secrets file), as the Java consumer requires.
+See [kafka-pipeline/README.md](../kafka-pipeline/README.md#security).
+
 Publishing never makes a gRPC call fail: if Kafka is not set or cannot be reached, the service works exactly
 as without it and logs a warning.
 

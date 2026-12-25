@@ -84,7 +84,7 @@ function Update-Certs([bool] $Renew = $false) {
     if ($LASTEXITCODE -ne 0) { throw "Making the certificates failed" }
 }
 
-# The lab passwords (security/lab_secrets.py), from the secrets file outside the repository (LAB_SECRETS_FILE in
+# The lab passwords and the Kafka signing secret (security/lab_secrets.py), from the secrets file outside the repository (LAB_SECRETS_FILE in
 # Jenkins: the lab-secrets credential). They become environment variables of this script, so docker compose hands
 # them to the containers and the Robot tests read them; they are never printed or written into the repository.
 function Get-SecretsFile {
@@ -105,7 +105,8 @@ function Import-LabSecrets([bool] $Required = $false) {
     }
     $values = Get-Content $file -Raw -Encoding UTF8 | ConvertFrom-Json
     $names = [ordered]@{ ELASTIC_PASSWORD = "elastic_password"; ES_CONSUMER_PASSWORD = "es_consumer_password"
-                         ES_TESTS_PASSWORD = "es_tests_password" }
+                         ES_TESTS_PASSWORD = "es_tests_password"; KIBANA_PASSWORD = "kibana_password"
+                         KAFKA_HMAC_SECRET = "kafka_hmac_key" }
     foreach ($name in $names.Keys) {
         $value = $values.($names[$name])
         if ($value) { Set-Item -Path "Env:$name" -Value $value }
@@ -116,13 +117,14 @@ function Import-LabSecrets([bool] $Required = $false) {
 # Containers created before the current certificates still serve the old ones: recreate them
 function Get-StaleCertsArgs {
     $ca = Join-Path $Root "certs\ca.crt"
-    # No container yet: nothing to recreate (docker inspect would fail, and its error stop this script)
-    $id = docker ps -aq --filter "name=^lab-elasticsearch$"
-    if (-not $id) { return @() }
-    $created = docker inspect -f "{{.Created}}" $id
-    if ((Get-Item $ca).LastWriteTimeUtc -gt ([datetime]::Parse($created)).ToUniversalTime()) {
-        Write-Step "The certificates are newer than the containers: recreating them"
-        return @("--force-recreate")
+    # Elasticsearch and Kafka serve certificates. No container yet: nothing to recreate (docker inspect would
+    # fail, and its error stop this script)
+    foreach ($id in @(docker ps -aq --filter "name=^lab-(elasticsearch|kafka)$")) {
+        $created = docker inspect -f "{{.Created}}" $id
+        if ((Get-Item $ca).LastWriteTimeUtc -gt ([datetime]::Parse($created)).ToUniversalTime()) {
+            Write-Step "The certificates are newer than the containers: recreating them"
+            return @("--force-recreate")
+        }
     }
     return @()
 }

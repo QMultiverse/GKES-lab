@@ -7,13 +7,22 @@ The Java consumer (kafka-pipeline/consumer-java) then writes it to Elasticsearch
 
 When the variable is not set, or Kafka cannot be reached, the service runs on its own exactly as before:
 publishing is a side effect and never makes a gRPC call fail.
+
+Kafka is secured: the service connects with TLS and its own client certificate (certs/grpc-service.crt), which
+may only write this topic, and signs every event (HMAC-SHA256 headers) so the Java consumer accepts it. Both
+come from security/clients.py; the signing secret from KAFKA_HMAC_SECRET or the lab secrets file.
 """
 
 import json
 import logging
 import os
 import socket
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from security.clients import hmac_secret, kafka_options, sign_message  # noqa: E402
 
 log = logging.getLogger("employee-server.kafka")
 
@@ -41,12 +50,13 @@ class KafkaEventPublisher:
         from kafka import KafkaProducer  # imported here so the service runs without kafka-python
 
         self.topic = topic
+        self.secret = hmac_secret()  # fails now, at start-up, rather than on every event
+        # No serializers: the event is turned into bytes here, because the signature covers exactly the bytes sent
         self.producer = KafkaProducer(
             bootstrap_servers=bootstrap_servers,
-            value_serializer=lambda v: json.dumps(v).encode("utf-8"),
-            key_serializer=lambda k: str(k).encode("utf-8"),
             acks="all",
             max_block_ms=5000,  # if Kafka goes away, give up after 5 s instead of the default 60 s
+            **kafka_options("grpc-service"),
         )
 
     def publish(self, event_type, employee):
@@ -56,8 +66,11 @@ class KafkaEventPublisher:
             "published_at": datetime.now(timezone.utc).isoformat(),
             **employee,
         }
+        key = str(employee.get("id")).encode("utf-8")
+        value = json.dumps(event).encode("utf-8")
         try:
-            self.producer.send(self.topic, key=employee.get("id"), value=event).get(timeout=10)
+            self.producer.send(self.topic, key=key, value=value,
+                               headers=sign_message(self.topic, key, value, self.secret)).get(timeout=10)
             log.info("Published %s for employee %s to %s", event_type, employee.get("id"), self.topic)
         except Exception as exc:  # Kafka down must not break the gRPC call
             log.warning("Could not publish %s to Kafka: %s", event_type, exc)

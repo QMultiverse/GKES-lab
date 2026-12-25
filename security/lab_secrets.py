@@ -7,9 +7,13 @@ The file is %USERPROFILE%\\.lab\\secrets.json, or the file LAB_SECRETS_FILE name
 credential, a copy of that file). run.ps1 reads it and hands each value to the containers and the Robot tests
 as an environment variable, so no password is written into the repository, a Robot log or an Xray upload.
 
-    elastic_password       Elasticsearch's built-in superuser: es-init uses it to create the other users
+    elastic_password       Elasticsearch's built-in superuser: es-init uses it to create the other users; also
+                           the login for Kibana in the browser
     es_consumer_password   user kafka-consumer: the Java consumer writes kafka-messages-*
     es_tests_password      user robot-tests: the Robot tests
+    kibana_password        user kibana_system: Kibana's own connection to Elasticsearch
+    kafka_hmac_key         the shared secret Kafka messages are signed with (HMAC-SHA256): producers sign, the
+                           Java consumer checks
 
 Values already in the file are kept; a value missing from it (one added by a later step) is added.
 """
@@ -21,7 +25,15 @@ import secrets
 import sys
 from pathlib import Path
 
-KEYS = ("elastic_password", "es_consumer_password", "es_tests_password")
+KEYS = ("elastic_password", "es_consumer_password", "es_tests_password", "kibana_password", "kafka_hmac_key")
+
+
+def read_value(key):
+    """One value from the secrets file, or None when the file or the value is missing."""
+    path = secrets_file()
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8")).get(key) or None
 
 
 def secrets_file():

@@ -47,15 +47,49 @@ Other useful commands:
 
 | Service | Address on your computer | Docker group | Notes |
 |---|---|---|---|
-| Kafka | `localhost:9092` | kafka, all | KRaft mode, no Zookeeper. Containers use `kafka:29092` |
+| Kafka | `localhost:9092` | kafka, all | KRaft mode, no Zookeeper. Containers use `kafka:29092`. TLS, client certificates, permissions ([Security](#security)) |
 | Elasticsearch | https://localhost:9200 | es, kafka, all | 8.17, single node, HTTPS and passwords ([details](../elasticsearch-tests/README.md#security)) |
 | Java consumer | (no port) | kafka, all | container `lab-kafka-consumer`; `.\run.ps1 logs kafka-consumer` |
-| Kibana | http://localhost:5601 | all | not yet set up for the secured Elasticsearch |
-| Kafka UI | http://localhost:8081 | all | 8081 because 8080 is often taken |
+| Kibana | http://localhost:5601 | all | HTTPS to Elasticsearch as `kibana_system`; log in as `elastic` (`elastic_password` in the lab secrets file) |
+| Kafka UI | http://localhost:8081 | all | 8081 because 8080 is often taken. TLS to Kafka with the `kafka-admin` certificate |
 
 When the group starts, a one-off `es-init` container creates the Elasticsearch users, and a one-off `kafka-init`
 container creates the topics: `employee-events` (3 partitions),
-`system-logs`, `user-actions` and `grpc-employee-events` (1 partition each).
+`system-logs`, `user-actions`, `grpc-employee-events` and `pipeline-dead-letter` (1 partition each), and Kafka's
+permissions (see [Security](#security)).
+
+## Security
+
+Kafka accepts only TLS connections with a client certificate signed by the lab CA (`certs/`, made by
+`.\run.ps1 certs`). The certificate's name is the user Kafka's permissions (ACLs) name; anything not allowed is
+denied:
+
+| Certificate | Used by | Allowed |
+|---|---|---|
+| `kafka-consumer` | the Java consumer | read the four topics as group `kafka-es-consumer`; write `pipeline-dead-letter` |
+| `grpc-service` | the gRPC service's Kafka publisher | write `grpc-employee-events` only |
+| `robot-tests` | the Robot tests | read, write, create `employee-events`, `system-logs`, `user-actions`; read `pipeline-dead-letter`; groups `robot-*` |
+| `kafka-admin` | `kafka-init`, the health check, Kafka UI | everything |
+
+**Signed messages (HMAC).** Every message must carry an HMAC-SHA256 signature made with the shared secret
+`kafka_hmac_key` from the lab secrets file, in three headers: `x-signature`, `x-key-id` (`k1`) and `x-signed-at`
+(Unix seconds). The signature covers the topic, the time, the key and the value, so a message cannot be changed,
+moved to another topic or replayed. The Python side signs in `security/clients.py` (`sign_message`), the Java
+consumer checks in `MessageVerifier`. A message that is unsigned, badly signed or signed more than 5 minutes
+before (or after) it is read is not indexed: the consumer copies it to `pipeline-dead-letter` with the headers
+`x-dlq-reason` (`unsigned`, `unknown-key`, `bad-signature` or `expired`), `x-original-topic`,
+`x-original-partition` and `x-original-offset`, and logs "Rejected ...". (A message produced by hand in Kafka UI
+is unsigned, so it ends up there too.)
+
+| Test | Tags | Checks |
+|---|---|---|
+| TC016 | security, tls | a plain-text connection is refused |
+| TC017 | security, tls, authentication | a TLS connection without a client certificate is refused |
+| TC018 | security, tls, authentication | a client certificate from another CA is refused |
+| TC019 | security, authorization | the consumer's certificate cannot write the topics |
+| TC020 | security, authorization | the gRPC service's certificate cannot read |
+| TC021 | security, authorization | the tests' certificate cannot write `grpc-employee-events` |
+| TC022–TC025 | security, hmac | a tampered, unsigned, wrongly signed or old message goes to `pipeline-dead-letter`, not Elasticsearch |
 
 ## What the Java consumer does
 
@@ -67,10 +101,15 @@ topics as consumer group `kafka-es-consumer` and writes each message to the inde
 | Class | Role |
 |---|---|
 | `App` | reads the settings, waits for Elasticsearch, starts the loop, stops cleanly on shutdown |
-| `Settings` | environment variables: `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_TOPICS`, `KAFKA_GROUP_ID`, `ELASTICSEARCH_URL`, `ELASTICSEARCH_CA_CERT`, `ELASTICSEARCH_USERNAME`, `ELASTICSEARCH_PASSWORD` (never logged) |
-| `KafkaToElasticsearch` | poll a batch, transform, bulk-index, then commit the offsets |
+| `Settings` | environment variables: `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_TOPICS`, `KAFKA_GROUP_ID`, `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SSL_CA_CERT`, `KAFKA_SSL_KEYSTORE`, `KAFKA_HMAC_SECRET`, `MAX_MESSAGE_AGE_SECONDS`, `DEAD_LETTER_TOPIC`, `ELASTICSEARCH_URL`, `ELASTICSEARCH_CA_CERT`, `ELASTICSEARCH_USERNAME`, `ELASTICSEARCH_PASSWORD` (password and secret never logged) |
+| `KafkaToElasticsearch` | poll a batch, check signatures (rejects to the dead-letter topic), transform, bulk-index, then commit the offsets |
+| `MessageVerifier` | checks a message's HMAC signature and age (unit tested, including a signature made by the Python side) |
 | `EventTransformer` | message to document: the fields below, index name, document id (unit tested) |
 | `ElasticsearchBulkWriter` | one `_bulk` request per batch over HTTPS, as user `kafka-consumer`; decides retry or reject from the response (unit tested) |
+
+**Connecting to the secured Kafka.** The consumer connects with TLS (`KAFKA_SECURITY_PROTOCOL=SSL`), trusting
+only the lab CA (`KAFKA_SSL_CA_CERT`), and identifies itself with `certs/kafka-consumer.pem` (`KAFKA_SSL_KEYSTORE`:
+its private key and certificate in one PEM file, which the Kafka client reads directly, no Java keystore).
 
 **Connecting to the secured Elasticsearch.** The consumer trusts only the lab CA (`ELASTICSEARCH_CA_CERT`,
 mounted read-only from `certs/ca.crt`): it builds an `SSLContext` from that PEM file, and Java's HTTP client
@@ -137,11 +176,15 @@ much faster: each process has to start Robot and connect first.
   curl.exe --ssl-no-revoke --cacert certs\ca.crt -u "robot-tests:$((Get-Content $env:USERPROFILE\.lab\secrets.json | ConvertFrom-Json).es_tests_password)" `
       "https://localhost:9200/_cat/indices/kafka-messages-*?v"
   ```
-- **Kafka from the command line**:
+- **Kafka from the command line** (as `kafka-admin`, with its TLS settings):
   ```powershell
-  docker exec lab-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+  docker exec lab-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 `
+      --command-config /etc/kafka/admin-client.properties --list
   docker exec lab-kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 `
-      --topic employee-events --from-beginning --max-messages 5
+      --consumer.config /etc/kafka/admin-client.properties --topic pipeline-dead-letter --from-beginning `
+      --max-messages 5 --property print.headers=true
+  docker exec lab-kafka /opt/kafka/bin/kafka-acls.sh --bootstrap-server localhost:9092 `
+      --command-config /etc/kafka/admin-client.properties --list
   ```
 
 ## Troubleshooting

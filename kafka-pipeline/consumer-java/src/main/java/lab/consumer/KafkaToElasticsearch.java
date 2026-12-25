@@ -1,17 +1,26 @@
 package lab.consumer;
 
+import org.apache.kafka.clients.CommonClientConfigs;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.config.SslConfigs;
 import org.apache.kafka.common.errors.WakeupException;
-import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.header.internals.RecordHeaders;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.time.Instant;
@@ -21,11 +30,16 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 
 /**
  * The consumer loop: poll a batch from Kafka, transform it, bulk-index it, and only then commit the offsets.
  * If Elasticsearch cannot take the batch, the consumer goes back to the batch's first offsets and tries again
  * after a pause, so no message is lost (at-least-once; document ids make re-deliveries overwrite, not duplicate).
+ *
+ * Every message must be signed (MessageVerifier). One that is not, or whose signature is wrong or too old, is
+ * not indexed: it is copied to the dead-letter topic, with headers saying why and where it came from.
  */
 public final class KafkaToElasticsearch implements Runnable {
 
@@ -36,26 +50,55 @@ public final class KafkaToElasticsearch implements Runnable {
     private final Settings settings;
     private final EventTransformer transformer;
     private final ElasticsearchBulkWriter writer;
-    private final KafkaConsumer<String, String> consumer;
+    private final MessageVerifier verifier;
+    // Bytes, not text: the signature covers exactly the bytes the producer sent
+    private final KafkaConsumer<byte[], byte[]> consumer;
+    private final KafkaProducer<byte[], byte[]> deadLetters;
     private volatile boolean running = true;
 
     public KafkaToElasticsearch(Settings settings, EventTransformer transformer, ElasticsearchBulkWriter writer) {
         this.settings = settings;
         this.transformer = transformer;
         this.writer = writer;
+        this.verifier = new MessageVerifier(settings.hmacSecret(), settings.maxMessageAge());
         this.consumer = new KafkaConsumer<>(consumerProperties(settings));
+        this.deadLetters = new KafkaProducer<>(producerProperties(settings));
+    }
+
+    /** TLS to Kafka: the broker's certificate checked against the CA, this consumer's own certificate sent. */
+    static void addSecurity(Properties props, Settings settings) {
+        props.put(CommonClientConfigs.SECURITY_PROTOCOL_CONFIG, settings.kafkaSecurityProtocol());
+        if (settings.kafkaSslCaCert() != null) {
+            props.put(SslConfigs.SSL_TRUSTSTORE_TYPE_CONFIG, "PEM");
+            props.put(SslConfigs.SSL_TRUSTSTORE_LOCATION_CONFIG, settings.kafkaSslCaCert().toString());
+        }
+        if (settings.kafkaSslKeystore() != null) {
+            props.put(SslConfigs.SSL_KEYSTORE_TYPE_CONFIG, "PEM");
+            props.put(SslConfigs.SSL_KEYSTORE_LOCATION_CONFIG, settings.kafkaSslKeystore().toString());
+        }
+    }
+
+    static Properties producerProperties(Settings settings) {
+        Properties props = new Properties();
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, settings.bootstrapServers());
+        props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
+        props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
+        props.put(ProducerConfig.ACKS_CONFIG, "all");
+        addSecurity(props, settings);
+        return props;
     }
 
     static Properties consumerProperties(Settings settings) {
         Properties props = new Properties();
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, settings.bootstrapServers());
         props.put(ConsumerConfig.GROUP_ID_CONFIG, settings.groupId());
-        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
-        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
         // New group: start from the oldest message. Offsets are committed by hand, after indexing.
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
         props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, "500");
+        addSecurity(props, settings);
         return props;
     }
 
@@ -64,10 +107,10 @@ public final class KafkaToElasticsearch implements Runnable {
         long backoff = 1_000;
         try {
             consumer.subscribe(settings.topics(), new ReadyWhenAssigned());
-            log.info("Consuming {} as group '{}', indexing into {}",
-                    settings.topics(), settings.groupId(), settings.elasticsearchUrl());
+            log.info("Consuming {} as group '{}', indexing into {}; unsigned or badly signed messages go to {}",
+                    settings.topics(), settings.groupId(), settings.elasticsearchUrl(), settings.deadLetterTopic());
             while (running) {
-                ConsumerRecords<String, String> records = consumer.poll(POLL);
+                ConsumerRecords<byte[], byte[]> records = consumer.poll(POLL);
                 if (records.isEmpty()) {
                     continue;
                 }
@@ -89,22 +132,41 @@ public final class KafkaToElasticsearch implements Runnable {
             Thread.currentThread().interrupt();
         } finally {
             consumer.close();
+            deadLetters.close();
             log.info("Consumer closed");
         }
     }
 
     /** True when the batch is done (indexed, or skipped for good); false when it must be retried. */
-    private boolean process(ConsumerRecords<String, String> records) throws InterruptedException {
+    private boolean process(ConsumerRecords<byte[], byte[]> records) throws InterruptedException {
         Instant now = Instant.now();
         List<EventTransformer.Document> documents = new ArrayList<>(records.count());
-        for (ConsumerRecord<String, String> record : records) {
+        List<Future<RecordMetadata>> rejected = new ArrayList<>();
+        for (ConsumerRecord<byte[], byte[]> record : records) {
+            MessageVerifier.Problem problem = verifier.check(record.topic(), record.key(), record.value(),
+                    record.headers(), now);
+            if (problem != null) {
+                log.warn("Rejected {}-{} offset {}: {}; sent to {}", record.topic(), record.partition(),
+                        record.offset(), problem.reason(), settings.deadLetterTopic());
+                rejected.add(deadLetters.send(deadLetter(settings.deadLetterTopic(), record, problem)));
+                continue;
+            }
             try {
                 documents.add(transformer.transform(record.topic(), record.partition(), record.offset(),
-                        record.key(), record.value(), now));
+                        text(record.key()), text(record.value()), now));
             } catch (EventTransformer.InvalidMessageException e) {
                 log.warn("Skipped {}-{} offset {}: {}", record.topic(), record.partition(), record.offset(),
                         e.getMessage());
             }
+        }
+        try {
+            for (Future<RecordMetadata> sent : rejected) {
+                sent.get();
+            }
+        } catch (ExecutionException e) {
+            log.warn("Could not write to the dead-letter topic {}: {}", settings.deadLetterTopic(),
+                    e.getCause().getMessage());
+            return false;
         }
         if (documents.isEmpty()) {
             return true;
@@ -121,10 +183,26 @@ public final class KafkaToElasticsearch implements Runnable {
         return true;
     }
 
+    /** The rejected message as it was, plus why it was rejected and where it came from. */
+    static ProducerRecord<byte[], byte[]> deadLetter(String topic, ConsumerRecord<byte[], byte[]> record,
+                                                    MessageVerifier.Problem problem) {
+        RecordHeaders headers = new RecordHeaders(record.headers().toArray());
+        headers.add("x-dlq-reason", problem.reason().getBytes(StandardCharsets.UTF_8));
+        headers.add("x-original-topic", record.topic().getBytes(StandardCharsets.UTF_8));
+        headers.add("x-original-partition", String.valueOf(record.partition()).getBytes(StandardCharsets.UTF_8));
+        headers.add("x-original-offset", String.valueOf(record.offset()).getBytes(StandardCharsets.UTF_8));
+        return new ProducerRecord<>(topic, null, record.key(),
+                record.value(), headers);
+    }
+
+    private static String text(byte[] bytes) {
+        return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
+    }
+
     /** Back to the first offset of the batch on each partition, so the next poll returns it again. */
-    private void rewind(ConsumerRecords<String, String> records) {
+    private void rewind(ConsumerRecords<byte[], byte[]> records) {
         Map<TopicPartition, Long> first = new HashMap<>();
-        for (ConsumerRecord<String, String> record : records) {
+        for (ConsumerRecord<byte[], byte[]> record : records) {
             first.merge(new TopicPartition(record.topic(), record.partition()), record.offset(), Math::min);
         }
         first.forEach(consumer::seek);

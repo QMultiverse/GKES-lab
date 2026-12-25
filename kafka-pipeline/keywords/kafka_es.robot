@@ -23,6 +23,20 @@ Own Messages Query
     ${query}=    Evaluate    {"query": {"term": {"test_id.keyword": $TEST_ID}}}
     RETURN    ${query}
 
+Message With Signature Problem Should Be Dead Lettered
+    [Documentation]    Produces a message with this signature problem and checks the Java consumer copied it to the
+    ...                dead-letter topic with the expected reason, and did not index it in Elasticsearch.
+    [Arguments]    ${problem}    ${expected_reason}    ${topic}=employee-events
+    ${message}=    Create Dictionary    name=Mallory    department=Security    event_type=employee_update
+    ...    test_id=${TEST_ID}
+    Produce Message With Signature Problem    ${topic}    ${message}    ${problem}
+    ${dead}=    Wait For Dead Letter Message    ${TEST_ID}    60
+    Should Be Equal    ${dead}[reason]    ${expected_reason}
+    Should Be Equal    ${dead}[original_topic]    ${topic}
+    ${query}=    Own Messages Query
+    ${indexed}=    Search Kafka Messages    kafka-messages-${topic}-*    ${query}
+    Should Be Empty    ${indexed}    The rejected message was indexed in Elasticsearch
+
 Setup Kafka ES Pipeline
     [Documentation]    Setup connections to Kafka and Elasticsearch.
     ...                With "--skip es" (Elasticsearch failed its health check) the tests tagged es are skipped,

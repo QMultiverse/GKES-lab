@@ -10,6 +10,7 @@ directly:
     certs/ca.crt                    the lab CA: every client and server trusts certificates signed by it
     certs/ca.key                    the CA's private key: only this script uses it
     certs/<name>.crt, <name>.key    a server or client certificate and its private key (PKCS#8)
+    certs/<name>.pem                the key and certificate in one file: what Kafka and its Java clients read
     certs/untrusted/...             a second CA and a client certificate from it, for the tests showing that
                                     certificates the lab CA did not sign are refused
 
@@ -35,12 +36,17 @@ RENEW_BEFORE_DAYS = 30
 ORGANISATION = "GKES lab"
 
 # The certificates signed by the lab CA. Servers list the names clients use to reach them (checked by every
-# client); clients are identified by their common name. A later step adds Kafka here.
+# client); clients are identified by their common name, which Kafka also uses as the user its permissions name.
 CERTS = {
     "grpc-server": {"kind": "server", "dns": ["localhost"], "ips": ["127.0.0.1", "::1"]},
-    # Elasticsearch: "elasticsearch" for the containers (the Java consumer), localhost for the Robot tests
+    # Elasticsearch and Kafka: their container name for the containers, localhost for the Robot tests
     "elasticsearch": {"kind": "server", "dns": ["elasticsearch", "localhost"], "ips": ["127.0.0.1", "::1"]},
+    # Kafka's broker also connects to itself (controller, other listener) with this certificate: both uses
+    "kafka": {"kind": "both", "dns": ["kafka", "localhost"], "ips": ["127.0.0.1", "::1"]},
     "robot-tests": {"kind": "client"},
+    "kafka-consumer": {"kind": "client"},   # the Java consumer
+    "grpc-service": {"kind": "client"},     # the gRPC service publishing its events to Kafka
+    "kafka-admin": {"kind": "client"},      # kafka-init (topics, permissions), the health check, Kafka UI
 }
 UNTRUSTED_DIR = "untrusted"
 UNTRUSTED_CLIENT = "robot-tests"
@@ -84,7 +90,8 @@ def make_cert(common_name, spec, ca_cert, ca_key):
     """A server or client certificate signed by the CA, and its key."""
     key = _new_key()
     now = _now()
-    usage = ExtendedKeyUsageOID.SERVER_AUTH if spec["kind"] == "server" else ExtendedKeyUsageOID.CLIENT_AUTH
+    usage = {"server": [ExtendedKeyUsageOID.SERVER_AUTH], "client": [ExtendedKeyUsageOID.CLIENT_AUTH],
+             "both": [ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH]}[spec["kind"]]
     builder = (x509.CertificateBuilder()
                .subject_name(_name(common_name)).issuer_name(ca_cert.subject)
                .public_key(key.public_key())
@@ -96,7 +103,7 @@ def make_cert(common_name, spec, ca_cert, ca_key):
                                             crl_sign=False, content_commitment=False, data_encipherment=False,
                                             key_agreement=False, encipher_only=False, decipher_only=False),
                               critical=True)
-               .add_extension(x509.ExtendedKeyUsage([usage]), critical=False)
+               .add_extension(x509.ExtendedKeyUsage(usage), critical=False)
                .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
                .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
                               critical=False))
@@ -109,18 +116,22 @@ def make_cert(common_name, spec, ca_cert, ca_key):
 
 def _write(folder, name, cert, key):
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / f"{name}.crt").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    (folder / f"{name}.key").write_bytes(key.private_bytes(serialization.Encoding.PEM,
-                                                           serialization.PrivateFormat.PKCS8,
-                                                           serialization.NoEncryption()))
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+    key_pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption())
+    (folder / f"{name}.crt").write_bytes(cert_pem)
+    (folder / f"{name}.key").write_bytes(key_pem)
+    if name != "ca":
+        (folder / f"{name}.pem").write_bytes(key_pem + cert_pem)
 
 
 def expected_files(out):
     files = [out / "ca.crt", out / "ca.key"]
     for name in CERTS:
-        files += [out / f"{name}.crt", out / f"{name}.key"]
+        files += [out / f"{name}.crt", out / f"{name}.key", out / f"{name}.pem"]
     untrusted = out / UNTRUSTED_DIR
-    files += [untrusted / "ca.crt", untrusted / f"{UNTRUSTED_CLIENT}.crt", untrusted / f"{UNTRUSTED_CLIENT}.key"]
+    files += [untrusted / "ca.crt", untrusted / f"{UNTRUSTED_CLIENT}.crt", untrusted / f"{UNTRUSTED_CLIENT}.key",
+              untrusted / f"{UNTRUSTED_CLIENT}.pem"]
     return files
 
 
@@ -152,7 +163,7 @@ def make_all(out, renew=False):
     reason = "renew requested" if renew else still_valid(out)
     if reason is None:
         return f"Certificates in {out} are valid: kept"
-    for old in list(out.glob("*.crt")) + list(out.glob("*.key")) + list((out / UNTRUSTED_DIR).glob("*")):
+    for old in [f for f in out.glob("*") if f.suffix in (".crt", ".key", ".pem")] + list((out / UNTRUSTED_DIR).glob("*")):
         old.unlink()
     ca_cert, ca_key = make_ca(f"{ORGANISATION} CA")
     _write(out, "ca", ca_cert, ca_key)

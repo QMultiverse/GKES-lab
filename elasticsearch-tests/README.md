@@ -127,7 +127,8 @@ This reads the password from the secrets file without showing it. `--ssl-no-revo
 otherwise try to check whether the certificate was revoked, which the lab CA does not publish. `robot-tests` sees only the test indexes and
 `kafka-messages-*`.
 
-Kibana (`.\run.ps1 up all`) is not yet set up for the secured Elasticsearch: that comes later.
+Kibana (`.\run.ps1 up all`, http://localhost:5601) connects over HTTPS as the built-in `kibana_system` user
+(`kibana_password` in the lab secrets file); log in to it in the browser as `elastic` (`elastic_password`).
 
 ## Troubleshooting
 

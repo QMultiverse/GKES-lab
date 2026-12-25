@@ -64,6 +64,20 @@ class MakeCertsTests(unittest.TestCase):
         usage = load(self.out / "robot-tests.crt").extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
         self.assertEqual(list(usage), [ExtendedKeyUsageOID.CLIENT_AUTH])
 
+    def test_kafka_certificate_is_server_and_client(self):
+        # The broker serves it and also connects to itself (controller, inter-broker) with it
+        cert = load(self.out / "kafka.crt")
+        usage = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+        self.assertEqual(set(usage), {ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH})
+        names = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        self.assertEqual(names.get_values_for_type(x509.DNSName), ["kafka", "localhost"])
+
+    def test_pem_files_hold_the_key_then_the_certificate(self):
+        # What Kafka and its Java clients read (ssl.keystore.type=PEM)
+        for name in make_certs.CERTS:
+            pem = (self.out / f"{name}.pem").read_bytes()
+            self.assertEqual(pem, (self.out / f"{name}.key").read_bytes() + (self.out / f"{name}.crt").read_bytes())
+
     def test_keys_are_pkcs8_and_match_their_certificates(self):
         for name in make_certs.CERTS:
             pem = (self.out / f"{name}.key").read_bytes()
