@@ -305,50 +305,50 @@ TC015: Verify Index Naming Pattern
 
 TC016: Plain Text Connection Is Refused
     [Documentation]    Kafka only speaks TLS: a client without encryption gets no answer
-    [Tags]    security    tls    kafka
+    [Tags]    SCRUM-113    security    tls    kafka
     Kafka Connection Should Be Refused    plain text
 
 TC017: Connection Without Client Certificate Is Refused
     [Documentation]    TLS alone is not enough: the broker requires a client certificate from the lab CA
-    [Tags]    security    tls    authentication    kafka
+    [Tags]    SCRUM-114    security    tls    authentication    kafka
     Kafka Connection Should Be Refused    no client certificate
 
 TC018: Client Certificate From Another CA Is Refused
     [Documentation]    A client certificate the lab CA did not sign is refused
-    [Tags]    security    tls    authentication    kafka
+    [Tags]    SCRUM-115    security    tls    authentication    kafka
     Kafka Connection Should Be Refused    untrusted client certificate
 
 TC019: Consumer Certificate Cannot Write To The Topics
     [Documentation]    Permissions per certificate: the Java consumer's certificate may read the topics, not write them
-    [Tags]    security    authorization    kafka
+    [Tags]    SCRUM-116    security    authorization    kafka
     Kafka Operation Should Be Denied    consumer certificate writes
 
 TC020: gRPC Service Certificate Cannot Read
     [Documentation]    The gRPC service's certificate may only write its own topic, not read it
-    [Tags]    security    authorization    kafka
+    [Tags]    SCRUM-117    security    authorization    kafka
     Kafka Operation Should Be Denied    grpc service certificate reads
 
 TC021: Tests Cannot Write The gRPC Service Topic
     [Documentation]    Only the gRPC service writes grpc-employee-events: the tests' certificate is denied
-    [Tags]    security    authorization    kafka
+    [Tags]    SCRUM-118    security    authorization    kafka
     Kafka Operation Should Be Denied    tests write the grpc service topic
 
 TC022: Tampered Message Goes To The Dead Letter Topic
     [Documentation]    A message changed after it was signed fails the HMAC check: dead-letter topic, not Elasticsearch
-    [Tags]    security    hmac    kafka    es
+    [Tags]    SCRUM-120    security    hmac    kafka    es
     Message With Signature Problem Should Be Dead Lettered    tampered    bad-signature
 
 TC023: Unsigned Message Goes To The Dead Letter Topic
     [Documentation]    A message without signature headers is rejected
-    [Tags]    security    hmac    kafka    es
+    [Tags]    SCRUM-121    security    hmac    kafka    es
     Message With Signature Problem Should Be Dead Lettered    unsigned    unsigned
 
 TC024: Message Signed With Another Secret Goes To The Dead Letter Topic
     [Documentation]    A signature made with a secret other than the lab's is rejected
-    [Tags]    security    hmac    kafka    es
+    [Tags]    SCRUM-122    security    hmac    kafka    es
     Message With Signature Problem Should Be Dead Lettered    wrong secret    bad-signature
 
 TC025: Old Signed Message Goes To The Dead Letter Topic
     [Documentation]    A correctly signed message made 10 minutes ago (a replay) is older than the 5 minutes allowed
-    [Tags]    security    hmac    kafka    es
+    [Tags]    SCRUM-123    security    hmac    kafka    es
     Message With Signature Problem Should Be Dead Lettered    expired    expired
