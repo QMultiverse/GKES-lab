@@ -1,0 +1,134 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  GKES-lab test evidence: a private, encrypted, versioned S3 bucket that keeps each Jenkins build's results for
+  a limited time, and an IAM user for Jenkins that may only add, read and list evidence (never delete it).
+  Setup, checks and teardown: infra/README.md.
+
+Parameters:
+  RetentionDays:
+    Type: Number
+    Default: 180
+    MinValue: 1
+    Description: Days a build's evidence is kept; then S3 deletes it automatically
+  OldVersionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: Days an overwritten or deleted file's previous version is kept (versioning)
+
+Resources:
+  EvidenceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      # Bucket names are unique across all of AWS: the account id makes this one unique
+      BucketName: !Sub "gkes-lab-evidence-${AWS::AccountId}"
+      # Never reachable from the internet, whatever a policy or upload says
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # Access is decided by policies only (no per-file ACLs)
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      # Encrypted at rest with keys S3 manages (free, nothing to look after)
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # An overwritten file keeps its previous version, so evidence cannot be silently replaced
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-evidence
+            Status: Enabled
+            Prefix: evidence/
+            ExpirationInDays: !Ref RetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref OldVersionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          # Once the old versions are gone, remove the leftover delete markers too
+          - Id: remove-expired-delete-markers
+            Status: Enabled
+            Prefix: evidence/
+            ExpiredObjectDeleteMarker: true
+      Tags:
+        - Key: project
+          Value: gkes-lab
+
+  EvidenceBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref EvidenceBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # Encrypted in transit too: anything not sent over HTTPS is refused, for everyone
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt EvidenceBucket.Arn
+              - !Sub "${EvidenceBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # Jenkins' identity: no console password, only an access key (created by hand, see infra/README.md, so the
+  # secret never passes through CloudFormation)
+  JenkinsEvidenceUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: lab-jenkins-evidence
+      Policies:
+        - PolicyName: evidence-add-read-list
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AddAndReadEvidence
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:GetObjectAttributes
+                Resource: !Sub "${EvidenceBucket.Arn}/evidence/*"
+              - Sid: ListEvidence
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt EvidenceBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - "evidence/"
+                      - "evidence/*"
+              # Never delete, even if a wider permission is added to this user later
+              - Sid: NeverDeleteEvidence
+                Effect: Deny
+                Action:
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:PutLifecycleConfiguration
+                  - s3:PutBucketVersioning
+                  - s3:PutBucketPolicy
+                  - s3:DeleteBucket
+                Resource:
+                  - !GetAtt EvidenceBucket.Arn
+                  - !Sub "${EvidenceBucket.Arn}/*"
+      Tags:
+        - Key: project
+          Value: gkes-lab
+
+Outputs:
+  BucketName:
+    Description: "Jenkins' EVIDENCE_BUCKET (a Jenkins setting, not committed: it contains the account id)"
+    Value: !Ref EvidenceBucket
+  Region:
+    Description: "Jenkins' EVIDENCE_REGION"
+    Value: !Ref AWS::Region
+  JenkinsUser:
+    Description: "Create this user's access key by hand and store it in Jenkins as credential aws-evidence"
+    Value: !Ref JenkinsEvidenceUser
