@@ -110,6 +110,8 @@ def publish(args):
         f"Jenkins build: {build}" if build else "",
         f"Git commit: {os.environ['GIT_COMMIT']}" if os.environ.get("GIT_COMMIT") else "",
         f"Agent: {os.environ['NODE_NAME']}" if os.environ.get("NODE_NAME") else "",
+        # The build's folder in the S3 evidence bucket (python -m evidence prefix; the bucket name is left out)
+        f"Evidence in S3 (kept 180 days): {os.environ['EVIDENCE_PREFIX']}" if os.environ.get("EVIDENCE_PREFIX") else "",
     ] if line)
 
     if args.dry_run:

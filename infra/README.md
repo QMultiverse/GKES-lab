@@ -134,6 +134,46 @@ In Jenkins:
 Then tell Claude the setup is done. The key's real test comes with the Jenkins changes: the first build uploads
 its evidence, and checks that deleting is refused.
 
+## What Jenkins uploads
+
+After publishing to Xray, every `lab-*` build uploads its evidence (the **Publish evidence** stage), whether the
+tests passed or failed. `lab-healthcheck` uploads only when a service is unhealthy. The code is `evidence/`.
+
+```
+evidence/<job>/<yyyy>/<mm>/<dd>/<build>-<commit>/      e.g. evidence/lab-all/2026/12/25/15-11ce2fe/
+    all/output.xml, all/log.html, all/report.html      the Robot results (one suite's folder in a suite job)
+    all/xray-result.json                               the Xray Test Execution, Test Plan and Test Set keys
+    healthcheck.json                                   the health status (lab-healthcheck)
+    manifest.json                                      uploaded last: build, commit, results, every file's SHA-256
+```
+
+- **Before uploading**, every file is searched for the lab's secrets (the lab secrets file, and the Xray, Jira
+  and AWS secrets of the build). One found: nothing is uploaded and the build says which file and which secret
+  (never its value).
+- **Each file is sent with its SHA-256 checksum**: S3 checks it on arrival and refuses a damaged file.
+- **After uploading, a delete is attempted and must be refused**: proof, in every build, that the Jenkins key
+  cannot remove evidence. The log says "Delete check: refused, as it must be".
+- **The links:** the build's description ends with "Evidence in S3: <folder>", and the Xray Test Execution's
+  description has a line "Evidence in S3 (kept 180 days): <folder>". The bucket name is not shown there (it
+  contains the account id): it is the `EVIDENCE_BUCKET` setting.
+- **If S3 cannot be reached**, or the upload fails, the build becomes UNSTABLE with the reason in the log; the
+  tests' results and the Xray publish are not affected. The `UPLOAD_EVIDENCE` parameter (default on) turns the
+  upload off for a build.
+
+Locally, `.\run.ps1 evidence-preview <suite|all>` shows what would be uploaded, with each file's hash; nothing
+leaves the PC (an upload outside Jenkins is refused).
+
+## Finding and checking evidence
+
+1. S3 → the bucket → `evidence/` → the job → date → `<build>-<commit>` (the folder in the build's description).
+2. Download `manifest.json` and the files you need (select a file → **Download**). The console downloads files
+   one at a time; put them in one folder, side by side or in their subfolders (`all\log.html`).
+3. Check they are exactly what the build uploaded:
+   ```powershell
+   .\run.ps1 evidence-verify C:\path\to\that\folder
+   ```
+   Each file is listed as **OK** (its SHA-256 matches the manifest), **CHANGED**, or not downloaded.
+
 ## Looking after it
 
 - **Retention** is automatic: S3 deletes each file 180 days after its upload, and previous versions 30 days

@@ -124,6 +124,13 @@ builds stop with "... is missing from ...: run .\run.ps1 secrets to add it".
 - The Test Environments used by `LAB_ENVIRONMENT` (`squad`, `SI`). Xray's results import does not create them;
   they were registered once through the Xray API on a Test Execution kept for that purpose (SCRUM-37)
 
+### 3c. The S3 evidence bucket
+Builds upload their evidence (results, Xray keys, a manifest with every file's SHA-256) to an S3 bucket, set up
+once by hand: [infra/README.md](../infra/README.md). Jenkins needs the credential **`aws-evidence`** (Username
+with password: the access key id and secret of the `lab-jenkins-evidence` user) and, under Manage Jenkins →
+System → Global properties → Environment variables, **`EVIDENCE_BUCKET`** and **`EVIDENCE_REGION`**. Without
+`EVIDENCE_BUCKET` the builds skip the upload.
+
 ### 4. The repository
 The jobs check the code out from GitHub: https://github.com/QMultiverse/GKES-lab (public, so no
 credentials are needed).
@@ -162,13 +169,14 @@ The parameters are configured here in Jenkins, not in the pipeline script: `lab-
 | `PUBLISH_TO_XRAY` | Boolean | ticked | Untick to run the tests without publishing |
 | `STOP_DOCKER` | Boolean | ticked | Untick to keep the containers running between builds (faster) |
 | `PARALLEL_TESTS` | Choice: `1`, `2`, `4`, `8` | `1` | How many tests of a suite run at the same time (Pabot). In `lab-all` each of the four suites gets this many, so `4` means up to 16 Robot processes. The end-to-end tests always run in order |
+| `UPLOAD_EVIDENCE` | Boolean | ticked | Untick to skip uploading the build's evidence to S3 ([infra/README.md](../infra/README.md)) |
 
 Only `LAB_ENVIRONMENT` must be defined: the build stops at once if it is missing. The others fall back to the
 defaults above. A Choice parameter lists the default first; put the job's usual environment first. Use a
 String parameter instead if you need free text.
 
-The build's name shows the environment (e.g. `#3 squad`), and its description each suite's result and the Xray
-Test Execution.
+The build's name shows the environment (e.g. `#3 squad`), and its description each suite's result, the Xray
+Test Execution and the build's evidence folder in S3.
 
 On these suites parallel running saves little: the tests are short, and each Pabot process has to start Robot
 and connect first. It pays off as suites grow or wait longer. Publishing is where builds used to spend most of

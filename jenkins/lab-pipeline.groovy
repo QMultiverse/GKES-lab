@@ -1,7 +1,7 @@
 // Shared pipeline for the lab's suites, loaded by jenkins/Jenkinsfile.<name>, for one suite or several at the
 // same time (run), and for the health check job (healthcheck, Jenkinsfile.healthcheck):
 //   setup -> build the Java consumer (kafka, e2e) -> health status -> [start services] -> run the Robot suite(s)
-//   -> Robot report -> publish to Xray, in one upload -> stop Docker
+//   -> Robot report -> publish to Xray, in one upload -> evidence to S3 -> stop Docker
 //
 //   lab.run(suites: ['grpc'], usesDocker: false)                          one suite (Jenkinsfile.grpc)
 //   lab.run(suites: ['grpc', 'kafka', 'es', 'e2e'], usesDocker: true)     all of them at once (Jenkinsfile.all)
@@ -15,6 +15,8 @@
 // not), with each test in its own suite's Test Set and a log of just that test as its evidence. The Python side
 // is xray_publisher. Failed tests make the build UNSTABLE and the other suites carry on; a suite that produced
 // no results at all (e.g. Docker did not start) fails the build after the others are published.
+// Evidence: the build's results and a manifest with each file's SHA-256 go to the S3 evidence bucket (the Python
+// side is evidence/; the bucket is set up by hand, infra/README.md). If S3 cannot take them the build is UNSTABLE.
 //
 // The job's parameters are set in Jenkins (job → Configure → This project is parameterized), not here:
 // this script never calls properties(), because that would overwrite what is configured in Jenkins.
@@ -24,6 +26,9 @@
 //   PUBLISH_TO_XRAY  optional  default on
 //   STOP_DOCKER      optional  default on
 //   PARALLEL_TESTS   optional  default 1: how many tests of a suite run at the same time (Pabot)
+//   UPLOAD_EVIDENCE  optional  default on: upload the build's evidence to S3
+// Jenkins settings (Manage Jenkins -> System -> Global properties), not parameters: EVIDENCE_BUCKET and
+// EVIDENCE_REGION. Without EVIDENCE_BUCKET no evidence is uploaded. Credential aws-evidence: the S3 key.
 
 def run(Map cfg) {
     List suites = cfg.suites
@@ -138,14 +143,29 @@ def run(Map cfg) {
                       outputFileName: 'output.xml', logFileName: 'log.html', reportFileName: 'report.html'
             }
 
+            String published = suites.size() == 1 ? suites[0] : 'all'
+            // The build's S3 evidence folder, decided now so the Xray Test Execution can name it
+            String evidencePrefix = evidenceEnabled() ?
+                powershell(returnStdout: true, script: '.\\.venv\\Scripts\\python.exe -m evidence prefix').trim() : ''
+            currentBuild.description = "${results}."
             stage('Publish to Xray') {
                 if (params.PUBLISH_TO_XRAY == false) {
                     echo 'PUBLISH_TO_XRAY is off: nothing published'
                 } else {
                     // One upload: one suite's results, or all of them merged (run.ps1 combine, results/all)
-                    String published = publish(suites.size() == 1 ? suites[0] : 'all')
-                    currentBuild.description = "${results}. Xray ${published}, plan '${env.TEST_PLAN}', " +
-                        "environment ${env.LAB_ENVIRONMENT}"
+                    String execution
+                    withEnv(["EVIDENCE_PREFIX=${evidencePrefix}"]) {
+                        execution = publish(published)
+                    }
+                    currentBuild.description = "${results}. Xray ${execution}, plan '${env.TEST_PLAN}', " +
+                        "environment ${env.LAB_ENVIRONMENT}."
+                }
+            }
+            stage('Publish evidence') {
+                // Failed tests are evidence too: this runs whatever the results
+                String uploaded = uploadEvidence(published, evidencePrefix)
+                if (uploaded) {
+                    currentBuild.description += " Evidence in S3: ${uploaded}"
                 }
                 if (missing) {
                     error "No results from ${missing.join(', ')}: the suite did not run (see its Test stage log)"
@@ -288,8 +308,51 @@ def healthStatus() {
     return [unhealthy: unhealthy, note: note]
 }
 
+// True when this build uploads evidence: UPLOAD_EVIDENCE not unticked, and the bucket configured in Jenkins
+def evidenceEnabled() {
+    return params.UPLOAD_EVIDENCE != false && env.EVIDENCE_BUCKET?.trim()
+}
+
+// Uploads a suite's results (or 'all', the merged ones) to the S3 evidence bucket, into prefix (empty: decided by
+// the upload), and checks the Jenkins key cannot delete them. Returns the S3 folder, or '' when nothing was
+// uploaded. An upload that fails makes the build UNSTABLE, not FAILED: the tests' own result stands.
+def uploadEvidence(String suite, String prefix) {
+    if (params.UPLOAD_EVIDENCE == false) {
+        echo 'UPLOAD_EVIDENCE is off: no evidence uploaded'
+        return ''
+    }
+    if (!env.EVIDENCE_BUCKET?.trim()) {
+        echo 'EVIDENCE_BUCKET is not set (Manage Jenkins -> System -> Global properties): no evidence uploaded. ' +
+             'See infra/README.md'
+        return ''
+    }
+    String uploaded = ''
+    catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE', message: 'Evidence not uploaded to S3') {
+        withEnv(["LAB_SUITE=${suite}", "EVIDENCE_PREFIX=${prefix}"]) {
+            withCredentials([usernamePassword(credentialsId: 'aws-evidence',
+                                              usernameVariable: 'AWS_ACCESS_KEY_ID',
+                                              passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+                powershell '''
+                    $evidenceArgs = @('upload', '--suite', $env:LAB_SUITE,
+                                      '--result-file', "results\\$env:LAB_SUITE\\evidence-result.json")
+                    # Windows PowerShell drops empty arguments, so pass --prefix only when set
+                    if ($env:EVIDENCE_PREFIX) { $evidenceArgs += @('--prefix', $env:EVIDENCE_PREFIX) }
+                    & .\\.venv\\Scripts\\python.exe -u -m evidence @evidenceArgs
+                    exit $LASTEXITCODE
+                '''
+            }
+            archiveArtifacts artifacts: "results/${suite}/evidence-result.json", allowEmptyArchive: true
+            uploaded = powershell(returnStdout: true, script: '''
+                (Get-Content "results\\$env:LAB_SUITE\\evidence-result.json" -Raw | ConvertFrom-Json).prefix
+            ''').trim()
+        }
+    }
+    return uploaded
+}
+
 // The lab-healthcheck job (Jenkinsfile.healthcheck): runs the healthcheck tests of grpc, es and kafka and archives
 // results/healthcheck.json for the other jobs. Nothing goes to Xray: the same tests are published by the suite jobs.
+// Evidence goes to S3 only when something is unhealthy (an hourly job would otherwise upload 24 times a day).
 // Meant to run hourly (Build periodically), with STOP_DOCKER unticked so the stack stays up.
 def healthcheck() {
     currentBuild.displayName = "#${currentBuild.number}"
@@ -330,6 +393,12 @@ def healthcheck() {
                   outputFileName: 'output.xml', logFileName: 'log.html', reportFileName: 'report.html'
         }
         if (rc != 0) {
+            stage('Publish evidence') {
+                String uploaded = uploadEvidence('all', '')
+                if (uploaded) {
+                    currentBuild.description += ". Evidence in S3: ${uploaded}"
+                }
+            }
             error "Unhealthy: ${currentBuild.description}"
         }
     } finally {
