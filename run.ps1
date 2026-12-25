@@ -150,8 +150,14 @@ function Start-Stack([string] $Group) {
 
 function Start-KafkaOnly {
     Write-Step "Starting Kafka only (Elasticsearch is skipped)"
-    docker compose --profile kafka up -d --wait kafka kafka-init | Out-Host
+    Update-Certs
+    $recreate = @(Get-StaleCertsArgs)  # @(): a one-item list would come back as a plain string
+    docker compose --profile kafka up -d --wait @recreate kafka kafka-init | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Kafka did not become healthy: try .\run.ps1 logs" }
+    # --wait counts kafka-init as ready once it runs (it has no health check), but the tests need the topics and
+    # permissions it is still creating: wait until it has finished
+    $code = docker wait lab-kafka-init
+    if ($code -ne "0") { throw "kafka-init failed (exit $code): try .\run.ps1 logs kafka-init" }
 }
 
 function Start-GrpcServer([bool] $WithKafka) {

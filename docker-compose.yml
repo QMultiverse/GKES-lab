@@ -117,22 +117,23 @@ services:
         $$T --topic user-actions --partitions 1
         $$T --topic grpc-employee-events --partitions 1
         $$T --topic pipeline-dead-letter --partitions 1
+        # Each command starts a Java program, the slow part: one command per principal and set of rights, each
+        # naming all its topics and groups (it grants every listed right on every listed resource)
         A="/opt/kafka/bin/kafka-acls.sh $$C --add"
-        for t in employee-events system-logs user-actions grpc-employee-events; do
-          $$A --allow-principal User:kafka-consumer --operation Read --operation Describe --topic $$t
-        done
-        $$A --allow-principal User:kafka-consumer --operation Read --group kafka-es-consumer
+        $$A --allow-principal User:kafka-consumer --operation Read --operation Describe \
+            --topic employee-events --topic system-logs --topic user-actions --topic grpc-employee-events \
+            --group kafka-es-consumer
         $$A --allow-principal User:kafka-consumer --operation Write --operation Describe --topic pipeline-dead-letter
         $$A --allow-principal User:grpc-service --operation Write --operation Describe --topic grpc-employee-events
-        for t in employee-events system-logs user-actions; do
-          $$A --allow-principal User:robot-tests --operation Write --operation Read --operation Describe \
-              --operation Create --topic $$t
-        done
+        $$A --allow-principal User:robot-tests --operation Write --operation Read --operation Describe \
+            --operation Create --topic employee-events --topic system-logs --topic user-actions
         $$A --allow-principal User:robot-tests --operation Read --operation Describe --topic pipeline-dead-letter
         $$A --allow-principal User:robot-tests --operation Read --group robot- --resource-pattern-type prefixed
         echo "Topics and permissions in place"
     environment:
       KAFKA_HEAP_OPTS: "-Xmx128m"
+      # Short-lived command-line tools: start faster with the quick compiler only and the simplest collector
+      KAFKA_JVM_PERFORMANCE_OPTS: "-XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Djava.awt.headless=true"
     volumes:
       - ./certs/ca.crt:/etc/kafka/certs/ca.crt:ro
       - ./certs/kafka.pem:/etc/kafka/certs/kafka.pem:ro
