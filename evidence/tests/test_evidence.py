@@ -7,11 +7,13 @@ the test expects and answers as S3 would, so nothing is sent anywhere and no AWS
 
 import base64
 import hashlib
+import io
 import json
 import os
 import shutil
 import tempfile
 import unittest
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -62,6 +64,11 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaises(EvidenceError):
             bundle.collect("grpc", self.results)
 
+    def test_archive_name_says_which_build(self):
+        self.assertEqual(bundle.archive_name(self.info), "evidence-lab-all-15-11ce2fe.zip")
+        self.assertEqual(bundle.archive_name(dict(self.info, job="folder/my job")),
+                         "evidence-folder-my-job-15-11ce2fe.zip")
+
     def test_prefix_is_job_date_build_and_commit(self):
         self.assertEqual(bundle.prefix(self.info), "evidence/lab-all/2026/12/25/15-11ce2fe/")
         odd = dict(self.info, job="folder/my job", build="7")
@@ -79,6 +86,7 @@ class EvidenceTest(unittest.TestCase):
         m = bundle.manifest("all", files, self.info, "evidence/x/", self.results)
         self.assertEqual(m["results"], {"passed": 5, "failed": 1, "skipped": 2})
         self.assertEqual(m["xray_test_execution"], "SCRUM-120")
+        self.assertEqual(m["archive"], "evidence-lab-all-15-11ce2fe.zip")
         log = next(f for f in m["files"] if f["path"] == "all/log.html")
         self.assertEqual(log["sha256"], hashlib.sha256(b"<html>log</html>").hexdigest())
         self.assertEqual(log["bytes"], len(b"<html>log</html>"))
@@ -117,29 +125,43 @@ class EvidenceTest(unittest.TestCase):
                                {"Bucket": "bkt", "Key": key, "Body": ANY, "ContentType": content_type,
                                 "ChecksumSHA256": checksum(data)})
 
-    def test_uploads_every_file_with_its_checksum_and_the_manifest_last(self):
+    def archive(self):
         files = bundle.collect("all", self.results)
         m = bundle.manifest("all", files, self.info, "evidence/p/", self.results)
-        for f in files:
-            types = {".html": "text/html; charset=utf-8", ".xml": "application/xml", ".json": "application/json"}
-            self.expect_put("evidence/p/" + f.relative_to(self.results).as_posix(), f.read_bytes(), types[f.suffix])
-        self.expect_put("evidence/p/manifest.json", json.dumps(m, indent=2).encode("utf-8"), "application/json")
+        return files, m, bundle.make_archive(files, self.results, m)
+
+    def test_the_zip_holds_every_file_at_its_path_and_the_manifest(self):
+        files, m, data = self.archive()
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            self.assertEqual(sorted(z.namelist()), ["all/log.html", "all/output.xml", "all/xray-result.json",
+                                                    "healthcheck.json", "manifest.json"])
+            self.assertEqual(z.read("all/log.html"), b"<html>log</html>")
+            self.assertEqual(json.loads(z.read("manifest.json")), m)
+            self.assertEqual(z.getinfo("all/log.html").compress_type, zipfile.ZIP_DEFLATED)
+
+    def test_the_same_evidence_always_makes_the_same_zip(self):
+        self.assertEqual(self.archive()[2], self.archive()[2])
+
+    def test_uploads_one_zip_with_its_checksum(self):
+        files, m, data = self.archive()
+        self.expect_put("evidence/p/evidence-lab-all-15-11ce2fe.zip", data, "application/zip")
         with self.stub:
-            summary = store.upload(self.s3, "bkt", "evidence/p/", files, self.results, m)
+            summary = store.upload(self.s3, "bkt", "evidence/p/", m["archive"], data, len(files) + 1)
             self.stub.assert_no_pending_responses()
+        self.assertEqual(summary["key"], "evidence/p/evidence-lab-all-15-11ce2fe.zip")
         self.assertEqual(summary["files"], 5)
-        self.assertEqual(summary["manifest"], "evidence/p/manifest.json")
+        self.assertEqual(summary["bytes"], len(data))
+        self.assertEqual(summary["sha256"], hashlib.sha256(data).hexdigest())
 
     def test_a_different_checksum_from_s3_fails_the_upload(self):
-        f = self.results / "healthcheck.json"
         self.stub.add_response("put_object", {"ChecksumSHA256": checksum(b"something else")})
         with self.stub, self.assertRaises(EvidenceError):
-            store.upload(self.s3, "bkt", "evidence/p/", [f], self.results, {})
+            store.upload(self.s3, "bkt", "evidence/p/", "e.zip", b"zip bytes", 1)
 
     def test_an_s3_error_fails_the_upload(self):
         self.stub.add_client_error("put_object", "AccessDenied", "Access Denied", 403)
-        with self.stub, self.assertRaisesRegex(EvidenceError, "Upload of evidence/p/healthcheck.json failed"):
-            store.upload(self.s3, "bkt", "evidence/p/", [self.results / "healthcheck.json"], self.results, {})
+        with self.stub, self.assertRaisesRegex(EvidenceError, "Upload of evidence/p/e.zip failed"):
+            store.upload(self.s3, "bkt", "evidence/p/", "e.zip", b"zip bytes", 1)
 
     # --- the delete check ---
 
@@ -182,10 +204,53 @@ class EvidenceTest(unittest.TestCase):
         (download / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
         shutil.copy(self.results / "all" / "output.xml", download / "output.xml")  # side by side: found by name
         (download / "log.html").write_text("<html>edited</html>", encoding="utf-8")
-        ok, missing, wrong = bundle.verify(download)
+        ok, missing, wrong, extra = bundle.verify(download)
         self.assertEqual(ok, ["all/output.xml"])
         self.assertEqual(wrong, ["all/log.html"])
         self.assertEqual(sorted(missing), ["all/xray-result.json", "healthcheck.json"])
+        self.assertEqual(extra, [])
+
+    def test_verify_a_downloaded_zip(self):
+        zip_path = self.tmp / "evidence.zip"
+        zip_path.write_bytes(self.archive()[2])
+        ok, missing, wrong, extra = bundle.verify(zip_path)
+        self.assertEqual(sorted(ok), ["all/log.html", "all/output.xml", "all/xray-result.json", "healthcheck.json"])
+        self.assertEqual((missing, wrong, extra), ([], [], []))
+        with mock.patch("sys.stdout"):
+            self.assertEqual(main(["verify", str(zip_path)]), 0)
+
+    def test_verify_finds_a_changed_or_added_file_in_a_zip(self):
+        files, m, _ = self.archive()
+        zip_path = self.tmp / "evidence.zip"
+        with zipfile.ZipFile(zip_path, "w") as z:
+            z.writestr("manifest.json", json.dumps(m))
+            z.writestr("all/output.xml", (self.results / "all" / "output.xml").read_bytes())
+            z.writestr("all/log.html", "<html>edited</html>")
+            z.writestr("all/extra.html", "added later")
+        ok, missing, wrong, extra = bundle.verify(zip_path)
+        self.assertEqual(ok, ["all/output.xml"])
+        self.assertEqual(wrong, ["all/log.html"])
+        self.assertEqual(sorted(missing), ["all/xray-result.json", "healthcheck.json"])
+        self.assertEqual(extra, ["all/extra.html"])
+        with mock.patch("sys.stdout"):
+            self.assertEqual(main(["verify", str(zip_path)]), 1)
+
+    def test_verify_refuses_a_zip_without_a_manifest(self):
+        zip_path = self.tmp / "other.zip"
+        with zipfile.ZipFile(zip_path, "w") as z:
+            z.writestr("readme.txt", "not evidence")
+        with self.assertRaisesRegex(EvidenceError, "holds no manifest.json"):
+            bundle.verify(zip_path)
+
+    def test_preview_writes_the_zip_and_it_is_never_evidence_itself(self):
+        with mock.patch.object(bundle, "RESULTS", self.results), \
+                mock.patch.object(bundle, "build_info", return_value=self.info), \
+                mock.patch.dict(os.environ, {"LAB_SECRETS_FILE": str(self.tmp / "none.json")}), \
+                mock.patch("sys.stdout"):
+            self.assertEqual(main(["preview", "--suite", "all"]), 0)
+        self.assertTrue(zipfile.is_zipfile(self.results / "all" / "evidence-preview.zip"))
+        names = [f.name for f in bundle.collect("all", self.results)]
+        self.assertNotIn("evidence-preview.zip", names)
 
 
 if __name__ == "__main__":

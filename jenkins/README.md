@@ -126,8 +126,8 @@ builds stop with "... is missing from ...: run .\run.ps1 secrets to add it".
   they were registered once through the Xray API on a Test Execution kept for that purpose (SCRUM-37)
 
 ### 3c. The S3 evidence bucket
-Builds upload their evidence (results, Xray keys, a manifest with every file's SHA-256) to an S3 bucket, set up
-once by hand: [infra/README.md](../infra/README.md). Jenkins needs the credential **`aws-evidence`** (Username
+Builds upload their evidence (results, Xray keys, a manifest with every file's SHA-256), as one zip per build,
+to an S3 bucket, set up once by hand: [infra/README.md](../infra/README.md). Jenkins needs the credential **`aws-evidence`** (Username
 with password: the access key id and secret of the `lab-jenkins-evidence` user) and, under Manage Jenkins →
 System → Global properties → Environment variables, **`EVIDENCE_BUCKET`** and **`EVIDENCE_REGION`**. Without
 `EVIDENCE_BUCKET` the builds skip the upload.

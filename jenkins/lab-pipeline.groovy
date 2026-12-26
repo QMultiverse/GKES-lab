@@ -15,7 +15,7 @@
 // not), with each test in its own suite's Test Set and a log of just that test as its evidence. The Python side
 // is xray_publisher. Failed tests make the build UNSTABLE and the other suites carry on; a suite that produced
 // no results at all (e.g. Docker did not start) fails the build after the others are published.
-// Evidence: the build's results and a manifest with each file's SHA-256 go to the S3 evidence bucket (the Python
+// Evidence: the build's results and a manifest with each file's SHA-256 go, as one zip, to the S3 evidence bucket (the Python
 // side is evidence/; the bucket is set up by hand, infra/README.md). If S3 cannot take them the build is UNSTABLE.
 //
 // The job's parameters are set in Jenkins (job → Configure → This project is parameterized), not here:

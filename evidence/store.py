@@ -1,24 +1,18 @@
 """
-The upload to S3. Each file is sent with its SHA-256 checksum, which S3 checks on arrival (a file damaged on the
-way is refused) and returns; the manifest goes last, so a build folder with a manifest is complete. Afterwards a
-delete is attempted, and must be refused: proof, on every build, that Jenkins' key cannot remove evidence.
+The upload to S3: the build's evidence zip, in one request, sent with its SHA-256 checksum, which S3 checks on
+arrival (a zip damaged on the way is refused) and returns. One object either arrives whole or not at all, so a
+build folder never holds half its evidence. Afterwards a delete is attempted, and must be refused: proof, on every
+build, that Jenkins' key cannot remove evidence.
 """
 
 import base64
 import hashlib
-import json
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from evidence.bundle import MANIFEST, EvidenceError
+from evidence.bundle import EvidenceError
 
-CONTENT_TYPES = {
-    ".html": "text/html; charset=utf-8",
-    ".xml": "application/xml",
-    ".json": "application/json",
-    ".log": "text/plain; charset=utf-8",
-    ".txt": "text/plain; charset=utf-8",
-}
+ZIP_CONTENT_TYPE = "application/zip"
 DELETE_CHECK = "delete-check"  # a key that never exists: deleting it must be refused, not done
 
 
@@ -35,16 +29,15 @@ def _put(s3, bucket, key, data, content_type):
     return len(data)
 
 
-def upload(s3, bucket, folder, files, results, manifest):
-    """Uploads the files (paths below results) and then the manifest into folder. Returns a summary."""
-    total = 0
-    for path in files:
-        key = folder + path.relative_to(results).as_posix()
-        total += _put(s3, bucket, key, path.read_bytes(), CONTENT_TYPES.get(path.suffix.lower(),
-                                                                             "application/octet-stream"))
-    data = json.dumps(manifest, indent=2).encode("utf-8")
-    total += _put(s3, bucket, folder + MANIFEST, data, CONTENT_TYPES[".json"])
-    return {"prefix": folder, "files": len(files) + 1, "bytes": total, "manifest": folder + MANIFEST}
+def upload(s3, bucket, folder, name, data, files):
+    """
+    Uploads the evidence zip (data, made by bundle.make_archive) as folder + name. files: how many files it
+    holds. Returns a summary, with the zip's SHA-256 (hex) to compare a download against.
+    """
+    key = folder + name
+    _put(s3, bucket, key, data, ZIP_CONTENT_TYPE)
+    return {"prefix": folder, "key": key, "archive": name, "files": files, "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest()}
 
 
 def check_delete_refused(s3, bucket, folder):

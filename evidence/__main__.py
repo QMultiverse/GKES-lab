@@ -2,9 +2,12 @@
 Build evidence in AWS S3.
 
     python -m evidence prefix                       the build's S3 folder (Jenkins passes it to the Xray upload)
-    python -m evidence preview --suite all          what would be uploaded: manifest in results/<suite>/evidence-preview.json
-    python -m evidence upload --suite all           upload (Jenkins only: refuses when BUILD_URL is not set)
-    python -m evidence verify FOLDER                check downloaded files against their manifest.json
+    python -m evidence preview --suite all          what would be uploaded: the zip and its manifest, written to
+                                                    results/<suite>/evidence-preview.zip and evidence-preview.json
+    python -m evidence upload --suite all           upload the zip (Jenkins only: refuses when BUILD_URL is not set)
+    python -m evidence verify ZIP_OR_FOLDER         check a downloaded evidence zip (or folder) against its manifest
+
+Each build's evidence is one zip in S3, so it is one download.
 
 upload needs EVIDENCE_BUCKET and EVIDENCE_REGION (Jenkins global properties) and the aws-evidence key as
 AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (the Jenkins credential). See infra/README.md.
@@ -45,13 +48,18 @@ def cmd_prefix(args):
 
 def cmd_preview(args):
     files, manifest = _bundle(args.suite)
-    out = bundle.RESULTS / args.suite / "evidence-preview.json"
+    folder = bundle.RESULTS / args.suite
+    out = folder / "evidence-preview.json"
     out.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    data = bundle.make_archive(files, bundle.RESULTS, manifest)
+    archive = folder / "evidence-preview.zip"
+    archive.write_bytes(data)
     size = sum(f["bytes"] for f in manifest["files"])
-    print(f"Would upload {len(files)} files + manifest.json ({_size(size)}) to {manifest['s3_prefix']}")
+    print(f"Would upload {manifest['archive']} to {manifest['s3_prefix']}: {len(files)} files + manifest.json, "
+          f"{_size(size)}, {_size(len(data))} zipped")
     for f in manifest["files"]:
         print(f"  {f['path']:<40} {_size(f['bytes']):>9}  sha256 {f['sha256'][:16]}...")
-    print(f"No secrets found. Nothing uploaded. Manifest: {out}")
+    print(f"No secrets found. Nothing uploaded. The zip as it would be uploaded: {archive}")
     return 0
 
 
@@ -67,29 +75,37 @@ def cmd_upload(args):
     from evidence import store
 
     files, manifest = _bundle(args.suite, args.prefix or None)
+    data = bundle.make_archive(files, bundle.RESULTS, manifest)
     s3 = boto3.client("s3", region_name=region)
-    summary = store.upload(s3, bucket, manifest["s3_prefix"], files, bundle.RESULTS, manifest)
+    summary = store.upload(s3, bucket, manifest["s3_prefix"], manifest["archive"], data, len(files) + 1)
     store.check_delete_refused(s3, bucket, manifest["s3_prefix"])
     summary.update(results=manifest["results"], xray_test_execution=manifest["xray_test_execution"],
                    delete_refused=True)
     if args.result_file:
         args.result_file.parent.mkdir(parents=True, exist_ok=True)
         args.result_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"Evidence uploaded: {summary['files']} files ({_size(summary['bytes'])}), checksums confirmed by S3, "
-          f"to {summary['prefix']} in the evidence bucket. Delete check: refused, as it must be.")
+    print(f"Evidence uploaded: {summary['archive']} ({summary['files']} files, {_size(summary['bytes'])} zipped), "
+          f"checksum confirmed by S3, to {summary['prefix']} in the evidence bucket. Delete check: refused, as it "
+          f"must be.")
+    print(f"Evidence zip SHA-256: {summary['sha256']} (compare with evidence-verify on a download)")
     return 0
 
 
 def cmd_verify(args):
-    ok, missing, wrong = bundle.verify(args.folder)
+    ok, missing, wrong, extra = bundle.verify(args.path)
+    where = "zip" if args.path.is_file() else "folder"
+    if args.path.is_file():
+        print(f"Zip SHA-256: {bundle.sha256(args.path)} (the build log shows the SHA-256 it uploaded)")
     for path in ok:
         print(f"  OK       {path}")
     for path in wrong:
         print(f"  CHANGED  {path}  (its SHA-256 does not match the manifest)")
+    for path in extra:
+        print(f"  EXTRA    {path}  (in the zip, but not in the manifest)")
     for path in missing:
-        print(f"  -        {path}  (not in the folder)")
-    print(f"{len(ok)} match, {len(wrong)} changed, {len(missing)} not downloaded")
-    return 1 if wrong else 0
+        print(f"  -        {path}  (not in the {where})")
+    print(f"{len(ok)} match, {len(wrong)} changed, {len(extra)} extra, {len(missing)} missing")
+    return 1 if wrong or extra or (missing and where == "zip") else 0
 
 
 def main(argv=None):
@@ -104,7 +120,7 @@ def main(argv=None):
     up.add_argument("--prefix", help="the S3 folder (default: from the build)")
     up.add_argument("--result-file", type=Path, help="write a summary here as JSON")
     ver = sub.add_parser("verify", help="check downloaded evidence against its manifest.json")
-    ver.add_argument("folder", type=Path)
+    ver.add_argument("path", type=Path, help="the downloaded evidence zip, or a folder holding manifest.json")
     args = parser.parse_args(argv)
     try:
         return {"prefix": cmd_prefix, "preview": cmd_preview, "upload": cmd_upload, "verify": cmd_verify}[

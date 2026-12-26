@@ -6,16 +6,19 @@ when there is one. Before anything leaves the machine, every file is searched fo
 secrets file's values, and the Xray, Jira and AWS secrets Jenkins hands to its steps): one found, nothing is
 uploaded.
 
-S3 folder: evidence/<job>/<yyyy>/<mm>/<dd>/<build>-<commit>/, e.g. evidence/lab-all/2026/12/25/15-11ce2fe/.
-The files keep their path below results/ (all/log.html, healthcheck.json), and manifest.json goes next to them.
+S3: one zip per build, so the evidence is one download: evidence/<job>/<yyyy>/<mm>/<dd>/<build>-<commit>/
+evidence-<job>-<build>-<commit>.zip, e.g. evidence/lab-all/2026/12/25/15-11ce2fe/evidence-lab-all-15-11ce2fe.zip.
+Inside, the files keep their path below results/ (all/log.html, healthcheck.json), with manifest.json at the top.
 """
 
 import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,7 +28,7 @@ REPO = Path(__file__).resolve().parent.parent
 RESULTS = REPO / "results"
 MANIFEST = "manifest.json"
 # Written by this package into results/<suite>/: not evidence themselves
-OWN_FILES = {"evidence-preview.json", "evidence-result.json"}
+OWN_FILES = {"evidence-preview.json", "evidence-preview.zip", "evidence-result.json"}
 # Secrets Jenkins may hand to a step as environment variables
 SECRET_ENV = ("AWS_SECRET_ACCESS_KEY", "XRAY_CLIENT_SECRET", "JIRA_API_TOKEN")
 MIN_SECRET_LENGTH = 8  # shorter values would match by chance
@@ -103,12 +106,24 @@ def build_info(now=None):
     }
 
 
-def prefix(info):
-    """The build's S3 folder, e.g. evidence/lab-all/2026/12/25/15-11ce2fe/."""
+def _job_and_build(info):
+    """The job name and build number, safe in an S3 key and a file name."""
     job = re.sub(r"[^A-Za-z0-9._-]+", "-", info["job"]).strip("-") or "job"
     build = re.sub(r"[^0-9A-Za-z]+", "", str(info["build"])) or "0"
+    return job, build
+
+
+def prefix(info):
+    """The build's S3 folder, e.g. evidence/lab-all/2026/12/25/15-11ce2fe/."""
+    job, build = _job_and_build(info)
     day = info["time"][:10].replace("-", "/")
     return f"evidence/{job}/{day}/{build}-{info['commit'][:7]}/"
+
+
+def archive_name(info):
+    """The zip's name, e.g. evidence-lab-all-15-11ce2fe.zip: it still says which build it is once downloaded."""
+    job, build = _job_and_build(info)
+    return f"evidence-{job}-{build}-{info['commit'][:7]}.zip"
 
 
 def robot_totals(output_xml):
@@ -136,6 +151,7 @@ def manifest(suite, files, info, folder, results=None):
         "suite": suite,
         **info,
         "s3_prefix": folder,
+        "archive": archive_name(info),
         "results": robot_totals(results / suite / "output.xml"),
         "xray_test_execution": xray_execution(suite, results),
         "files": [{"path": f.relative_to(results).as_posix(), "bytes": f.stat().st_size, "sha256": sha256(f)}
@@ -143,12 +159,42 @@ def manifest(suite, files, info, folder, results=None):
     }
 
 
-def verify(folder):
+def _zip_time(manifest):
+    """The build's time as a zip entry time; the oldest a zip can hold when there is none."""
+    numbers = [int(n) for n in re.findall(r"\d+", manifest.get("time", ""))[:6]]
+    return tuple(numbers) if len(numbers) == 6 and numbers[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
+
+
+def make_archive(files, results, manifest):
     """
-    Checks downloaded evidence against its manifest: folder holds manifest.json and any of the build's files
-    (in their folders, like all/log.html, or all side by side). Returns (ok, missing, wrong) lists of paths.
+    The zip that is uploaded: every file at its path below results (all/log.html, healthcheck.json) and
+    manifest.json at the top, compressed. Every entry carries the build's time, so the same files and manifest
+    always make exactly the same zip (bytes and SHA-256).
     """
-    folder = Path(folder)
+    stamp = _zip_time(manifest)
+    entries = [(f.relative_to(results).as_posix(), f.read_bytes()) for f in files]
+    entries.append((MANIFEST, json.dumps(manifest, indent=2).encode("utf-8")))
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, data in entries:
+            entry = zipfile.ZipInfo(name, date_time=stamp)
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            entry.external_attr = 0o644 << 16  # an ordinary readable file
+            archive.writestr(entry, data)
+    return buffer.getvalue()
+
+
+def verify(path):
+    """
+    Checks downloaded evidence against its manifest. path: the build's zip, as downloaded from S3; or a folder
+    holding manifest.json and any of the build's files (evidence from before the zip, or an unzipped one; the
+    files in their folders, like all/log.html, or all side by side).
+    Returns (ok, missing, wrong, extra) lists of paths; extra: files in the zip that the manifest does not list.
+    """
+    path = Path(path)
+    if path.is_file():
+        return _verify_zip(path)
+    folder = path
     listed = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))["files"]
     present = [f for f in folder.rglob("*") if f.is_file() and f.name != MANIFEST]
     ok, missing, wrong = [], [], []
@@ -163,4 +209,24 @@ def verify(folder):
             ok.append(entry["path"])
         else:
             wrong.append(entry["path"])
-    return ok, missing, wrong
+    return ok, missing, wrong, []
+
+
+def _verify_zip(path):
+    if not zipfile.is_zipfile(path):
+        raise EvidenceError(f"{path} is not a zip: give the downloaded evidence zip, or a folder with manifest.json")
+    with zipfile.ZipFile(path) as archive:
+        names = set(archive.namelist())
+        if MANIFEST not in names:
+            raise EvidenceError(f"{path.name} holds no {MANIFEST}: it is not a lab evidence zip")
+        listed = json.loads(archive.read(MANIFEST).decode("utf-8"))["files"]
+        ok, missing, wrong = [], [], []
+        for entry in listed:
+            if entry["path"] not in names:
+                missing.append(entry["path"])
+            elif hashlib.sha256(archive.read(entry["path"])).hexdigest() == entry["sha256"]:
+                ok.append(entry["path"])
+            else:
+                wrong.append(entry["path"])
+        extra = sorted(names - {entry["path"] for entry in listed} - {MANIFEST})
+    return ok, missing, wrong, extra

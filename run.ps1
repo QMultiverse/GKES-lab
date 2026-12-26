@@ -30,8 +30,9 @@
                              them, and tag them (writes to Xray: shows the plan and asks first)
                              Only the Jenkins pipelines publish to Xray: see jenkins\README.md
   evidence-preview <suite|all>  show what Jenkins would upload to the S3 evidence bucket for a suite's (or all)
-                             last results, with each file's SHA-256 (results\<suite>\evidence-preview.json)
-  evidence-verify <folder>   check evidence downloaded from S3 against its manifest.json (see infra\README.md)
+                             last results: one zip, each file's SHA-256 (results\<suite>\evidence-preview.zip)
+  evidence-verify <zip>      check an evidence zip downloaded from S3 against the manifest inside it (or a
+                             folder holding manifest.json; see infra\README.md)
 #>
 param(
     [Parameter(Position = 0)] [string] $Command = "help",
@@ -440,10 +441,10 @@ function Show-EvidencePreview([string] $Suite) {
     if ($LASTEXITCODE -ne 0) { throw "Evidence preview failed" }
 }
 
-function Test-Evidence([string] $Folder) {
-    if (-not $Folder) { throw "Say which folder: the one holding the downloaded manifest.json and files." }
-    & $Py -m evidence verify $Folder | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "Evidence check failed: a file does not match its manifest" }
+function Test-Evidence([string] $Path) {
+    if (-not $Path) { throw "Say which evidence zip (as downloaded from S3), or a folder holding manifest.json." }
+    & $Py -m evidence verify $Path | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Evidence check failed: see the lines above (a file changed, added or missing)" }
 }
 
 function Add-XrayTags([string] $Suite) {
@@ -565,5 +566,5 @@ switch ($Command) {
     "evidence-preview" { Assert-Venv; Show-EvidencePreview $Target }
     "evidence-verify" { Assert-Venv; Test-Evidence $Target }
     "xray-create" { Assert-Venv; New-XrayTests $Target }
-    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 35) | Select-Object -Skip 1 -First 33 }
+    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 36) | Select-Object -Skip 1 -First 34 }
 }

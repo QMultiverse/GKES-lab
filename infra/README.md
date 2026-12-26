@@ -1,7 +1,7 @@
 # Test evidence in AWS S3: setup
 
 Every Jenkins build's results (Robot reports and logs, the Xray Test Execution it created, a manifest with a
-SHA-256 hash of every file) will be kept in an S3 bucket for 180 days. This page sets up the AWS side, once, by
+SHA-256 hash of every file) are kept in an S3 bucket for 180 days, as one zip per build. This page sets up the AWS side, once, by
 hand in the AWS console: the bucket, its rules, and a limited identity for Jenkins. Nothing here changes the
 lab's code or Jenkins pipelines; that comes after these steps are done and checked.
 
@@ -139,18 +139,24 @@ its evidence, and checks that deleting is refused.
 After publishing to Xray, every `lab-*` build uploads its evidence (the **Publish evidence** stage), whether the
 tests passed or failed. `lab-healthcheck` uploads only when a service is unhealthy. The code is `evidence/`.
 
+One zip per build, so the evidence is one download:
+
 ```
 evidence/<job>/<yyyy>/<mm>/<dd>/<build>-<commit>/      e.g. evidence/lab-all/2026/12/25/15-11ce2fe/
-    all/output.xml, all/log.html, all/report.html      the Robot results (one suite's folder in a suite job)
-    all/xray-result.json                               the Xray Test Execution, Test Plan and Test Set keys
-    healthcheck.json                                   the health status (lab-healthcheck)
-    manifest.json                                      uploaded last: build, commit, results, every file's SHA-256
+    evidence-<job>-<build>-<commit>.zip                e.g. evidence-lab-all-15-11ce2fe.zip, holding:
+        all/output.xml, all/log.html, all/report.html  the Robot results (one suite's folder in a suite job)
+        all/xray-result.json                           the Xray Test Execution, Test Plan and Test Set keys
+        healthcheck.json                               the health status (lab-healthcheck)
+        manifest.json                                  build, commit, results, every file's size and SHA-256
 ```
 
 - **Before uploading**, every file is searched for the lab's secrets (the lab secrets file, and the Xray, Jira
   and AWS secrets of the build). One found: nothing is uploaded and the build says which file and which secret
   (never its value).
-- **Each file is sent with its SHA-256 checksum**: S3 checks it on arrival and refuses a damaged file.
+- **The zip is sent in one request with its SHA-256 checksum**: S3 checks it on arrival and refuses a damaged
+  zip, and one object arrives whole or not at all. The build log ends the stage with the zip's SHA-256 ("Evidence
+  zip SHA-256: ..."), also kept in `evidence-result.json`. The same files always make exactly the same zip.
+- Builds from before 26 December 2026 uploaded the files one by one, with `manifest.json` next to them.
 - **After uploading, a delete is attempted and must be refused**: proof, in every build, that the Jenkins key
   cannot remove evidence. The log says "Delete check: refused, as it must be".
 - **The links:** the build's description ends with "Evidence in S3: <folder>", and the Xray Test Execution's
@@ -160,19 +166,22 @@ evidence/<job>/<yyyy>/<mm>/<dd>/<build>-<commit>/      e.g. evidence/lab-all/202
   tests' results and the Xray publish are not affected. The `UPLOAD_EVIDENCE` parameter (default on) turns the
   upload off for a build.
 
-Locally, `.\run.ps1 evidence-preview <suite|all>` shows what would be uploaded, with each file's hash; nothing
-leaves the PC (an upload outside Jenkins is refused).
+Locally, `.\run.ps1 evidence-preview <suite|all>` shows what would be uploaded, with each file's hash, and
+writes the zip as it would be uploaded to `results\<suite>\evidence-preview.zip`; nothing leaves the PC (an
+upload outside Jenkins is refused).
 
 ## Finding and checking evidence
 
 1. S3 → the bucket → `evidence/` → the job → date → `<build>-<commit>` (the folder in the build's description).
-2. Download `manifest.json` and the files you need (select a file → **Download**). The console downloads files
-   one at a time; put them in one folder, side by side or in their subfolders (`all\log.html`).
-3. Check they are exactly what the build uploaded:
+2. Select the zip (`evidence-<job>-<build>-<commit>.zip`) → **Download**. That is all the build's evidence;
+   unzip it to read the Robot report and log.
+3. Optional, to show it is exactly what the build uploaded (for example in an audit):
    ```powershell
-   .\run.ps1 evidence-verify C:\path\to\that\folder
+   .\run.ps1 evidence-verify C:\Users\<you>\Downloads\evidence-lab-all-15-11ce2fe.zip
    ```
-   Each file is listed as **OK** (its SHA-256 matches the manifest), **CHANGED**, or not downloaded.
+   It prints the zip's SHA-256 (compare it with the one in the build log) and lists each file as **OK** (its
+   SHA-256 matches the manifest), **CHANGED**, **EXTRA** (in the zip but not in the manifest) or missing.
+   For a build from before the zip, download `manifest.json` and the files into one folder and give the folder.
 
 ## Looking after it
 
