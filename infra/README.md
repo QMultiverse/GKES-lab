@@ -146,6 +146,7 @@ evidence/<job>/<yyyy>/<mm>/<dd>/<build>-<commit>/      e.g. evidence/lab-all/202
     evidence-<job>-<build>-<commit>.zip                e.g. evidence-lab-all-15-11ce2fe.zip, holding:
         all/output.xml, all/log.html, all/report.html  the Robot results (one suite's folder in a suite job)
         all/xray-result.json                           the Xray Test Execution, Test Plan and Test Set keys
+        all/telemetry.json                             the results as data: tests, waits, build (see below)
         healthcheck.json                               the health status (lab-healthcheck)
         manifest.json                                  build, commit, results, every file's size and SHA-256
 ```
@@ -157,6 +158,13 @@ evidence/<job>/<yyyy>/<mm>/<dd>/<build>-<commit>/      e.g. evidence/lab-all/202
   zip, and one object arrives whole or not at all. The build log ends the stage with the zip's SHA-256 ("Evidence
   zip SHA-256: ..."), also kept in `evidence-result.json`. The same files always make exactly the same zip.
 - Builds from before 26 December 2026 uploaded the files one by one, with `manifest.json` next to them.
+- **Telemetry:** `telemetry.json` holds the build's results as data, for observability and machine learning:
+  every test (Xray key, status, duration, failure message), every wait for the pipeline (for example Kafka to
+  Elasticsearch: how long it took to deliver), and the build's totals and time per suite. It is built from
+  `output.xml` just before the upload (`telemetry/`) and checked against its contract; if it cannot be made, the
+  build warns and the evidence is uploaded without it. Design: `docs/design/stage-1-build-telemetry.md`.
+  `.\run.ps1 telemetry <zip or folder of zips>` summarises downloaded evidence; zips from before telemetry are
+  read from their `output.xml`.
 - **After uploading, a delete is attempted and must be refused**: proof, in every build, that the Jenkins key
   cannot remove evidence. The log says "Delete check: refused, as it must be".
 - **The links:** the build's description ends with "Evidence in S3: <folder>", and the Xray Test Execution's

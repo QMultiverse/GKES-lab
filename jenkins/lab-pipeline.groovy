@@ -17,6 +17,7 @@
 // no results at all (e.g. Docker did not start) fails the build after the others are published.
 // Evidence: the build's results and a manifest with each file's SHA-256 go, as one zip, to the S3 evidence bucket (the Python
 // side is evidence/; the bucket is set up by hand, infra/README.md). If S3 cannot take them the build is UNSTABLE.
+// The zip also holds the build's telemetry (telemetry/: tests, waits, build as data), for observability and ML.
 //
 // The job's parameters are set in Jenkins (job → Configure → This project is parameterized), not here:
 // this script never calls properties(), because that would overwrite what is configured in Jenkins.
@@ -326,6 +327,16 @@ def uploadEvidence(String suite, String prefix) {
         echo 'EVIDENCE_BUCKET is not set (Manage Jenkins -> System -> Global properties): no evidence uploaded. ' +
              'See infra/README.md'
         return ''
+    }
+    // Telemetry first (results/<suite>/telemetry.json: tests, waits, build), so the evidence zip holds it. It is
+    // not essential: if it cannot be made, a warning, and the evidence is uploaded without it
+    // (docs/design/stage-1-build-telemetry.md)
+    withEnv(["LAB_SUITE=${suite}"]) {
+        int telemetry = powershell(returnStatus: true,
+            script: '& .\\.venv\\Scripts\\python.exe -u -m telemetry build --suite $env:LAB_SUITE; exit $LASTEXITCODE')
+        if (telemetry != 0) {
+            echo 'WARNING: no telemetry for this build (the reason is above); the evidence is uploaded without it'
+        }
     }
     String uploaded = ''
     catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE', message: 'Evidence not uploaded to S3') {

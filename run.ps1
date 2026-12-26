@@ -30,9 +30,11 @@
                              them, and tag them (writes to Xray: shows the plan and asks first)
                              Only the Jenkins pipelines publish to Xray: see jenkins\README.md
   evidence-preview <suite|all>  show what Jenkins would upload to the S3 evidence bucket for a suite's (or all)
-                             last results: one zip, each file's SHA-256 (results\<suite>\evidence-preview.zip)
+                             last results: one zip with telemetry, each file's SHA-256 (results\<suite>\evidence-preview.zip)
   evidence-verify <zip>      check an evidence zip downloaded from S3 against the manifest inside it (or a
                              folder holding manifest.json; see infra\README.md)
+  telemetry <suite|zip|folder>  build a suite's telemetry from its last results (results\<suite>\telemetry.json),
+                             or summarise the telemetry in a downloaded evidence zip or a folder of zips
 #>
 param(
     [Parameter(Position = 0)] [string] $Command = "help",
@@ -437,8 +439,23 @@ function Show-XrayPreview([string] $Suite) {
 
 function Show-EvidencePreview([string] $Suite) {
     if ($Suite -ne "all") { Assert-Suite $Suite }
+    # As in Jenkins: the telemetry first, so the preview zip holds it; without it the evidence still goes
+    & $Py -m telemetry build --suite $Suite | Out-Host
+    if ($LASTEXITCODE -ne 0) { Write-Warning "No telemetry: the evidence would be uploaded without it (see above)" }
     & $Py -m evidence preview --suite $Suite | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Evidence preview failed" }
+}
+
+# Telemetry: a suite's (or all) last results -> results\<suite>\telemetry.json and a summary; or the summary of
+# a downloaded evidence zip, telemetry.json or folder of zips (older zips are read from their output.xml)
+function Show-Telemetry([string] $Target) {
+    if (-not $Target) { throw "Say which: a suite (grpc, es, kafka, e2e, all), an evidence zip, or a folder of zips." }
+    if ($Target -in @("grpc", "es", "kafka", "e2e", "all")) {
+        & $Py -m telemetry build --suite $Target | Out-Host
+    } else {
+        & $Py -m telemetry summary $Target | Out-Host
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Telemetry failed: see the line above" }
 }
 
 function Test-Evidence([string] $Path) {
@@ -565,6 +582,7 @@ switch ($Command) {
     "xray-tags" { Assert-Venv; Add-XrayTags $Target }
     "evidence-preview" { Assert-Venv; Show-EvidencePreview $Target }
     "evidence-verify" { Assert-Venv; Test-Evidence $Target }
+    "telemetry" { Assert-Venv; Show-Telemetry $Target }
     "xray-create" { Assert-Venv; New-XrayTests $Target }
-    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 36) | Select-Object -Skip 1 -First 34 }
+    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 38) | Select-Object -Skip 1 -First 36 }
 }
