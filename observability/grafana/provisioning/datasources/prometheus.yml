@@ -1,0 +1,12 @@
+# Grafana's one data source, loaded on start: the lab's Prometheus (uid "prometheus", used by every dashboard)
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 5s

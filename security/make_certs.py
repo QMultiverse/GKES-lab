@@ -47,6 +47,7 @@ CERTS = {
     "kafka-consumer": {"kind": "client"},   # the Java consumer
     "grpc-service": {"kind": "client"},     # the gRPC service publishing its events to Kafka
     "kafka-admin": {"kind": "client"},      # kafka-init (topics, permissions), the health check, Kafka UI
+    "metrics": {"kind": "client"},          # kafka-exporter (observability): may only describe topics and the group
 }
 UNTRUSTED_DIR = "untrusted"
 UNTRUSTED_CLIENT = "robot-tests"

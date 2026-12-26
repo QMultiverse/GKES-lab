@@ -27,9 +27,11 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 
@@ -54,15 +56,19 @@ public final class KafkaToElasticsearch implements Runnable {
     // Bytes, not text: the signature covers exactly the bytes the producer sent
     private final KafkaConsumer<byte[], byte[]> consumer;
     private final KafkaProducer<byte[], byte[]> deadLetters;
+    private final ConsumerMetrics metrics;
     private volatile boolean running = true;
 
-    public KafkaToElasticsearch(Settings settings, EventTransformer transformer, ElasticsearchBulkWriter writer) {
+    public KafkaToElasticsearch(Settings settings, EventTransformer transformer, ElasticsearchBulkWriter writer,
+                                ConsumerMetrics metrics) {
         this.settings = settings;
         this.transformer = transformer;
         this.writer = writer;
+        this.metrics = metrics;
         this.verifier = new MessageVerifier(settings.hmacSecret(), settings.maxMessageAge());
         this.consumer = new KafkaConsumer<>(consumerProperties(settings));
         this.deadLetters = new KafkaProducer<>(producerProperties(settings));
+        metrics.bindKafka(consumer);
     }
 
     /** TLS to Kafka: the broker's certificate checked against the CA, this consumer's own certificate sent. */
@@ -118,6 +124,7 @@ public final class KafkaToElasticsearch implements Runnable {
                     consumer.commitSync();
                     backoff = 1_000;
                 } else {
+                    metrics.batchRetried();
                     rewind(records);
                     log.info("Retrying the batch in {} s", backoff / 1000);
                     Thread.sleep(backoff);
@@ -141,22 +148,28 @@ public final class KafkaToElasticsearch implements Runnable {
     private boolean process(ConsumerRecords<byte[], byte[]> records) throws InterruptedException {
         Instant now = Instant.now();
         List<EventTransformer.Document> documents = new ArrayList<>(records.count());
+        List<ConsumerRecord<byte[], byte[]>> sources = new ArrayList<>(records.count());  // each document's message
         List<Future<RecordMetadata>> rejected = new ArrayList<>();
+        List<String> reasons = new ArrayList<>();
         for (ConsumerRecord<byte[], byte[]> record : records) {
+            metrics.read(record.topic());
             MessageVerifier.Problem problem = verifier.check(record.topic(), record.key(), record.value(),
                     record.headers(), now);
             if (problem != null) {
                 log.warn("Rejected {}-{} offset {}: {}; sent to {}", record.topic(), record.partition(),
                         record.offset(), problem.reason(), settings.deadLetterTopic());
                 rejected.add(deadLetters.send(deadLetter(settings.deadLetterTopic(), record, problem)));
+                reasons.add(problem.reason());
                 continue;
             }
             try {
                 documents.add(transformer.transform(record.topic(), record.partition(), record.offset(),
                         text(record.key()), text(record.value()), now));
+                sources.add(record);
             } catch (EventTransformer.InvalidMessageException e) {
                 log.warn("Skipped {}-{} offset {}: {}", record.topic(), record.partition(), record.offset(),
                         e.getMessage());
+                metrics.skipped();
             }
         }
         try {
@@ -168,16 +181,28 @@ public final class KafkaToElasticsearch implements Runnable {
                     e.getCause().getMessage());
             return false;
         }
+        reasons.forEach(metrics::deadLetter);
         if (documents.isEmpty()) {
             return true;
         }
+        long started = System.nanoTime();
         ElasticsearchBulkWriter.Outcome outcome = writer.write(documents);
+        Duration took = Duration.ofNanos(System.nanoTime() - started);
         if (outcome.retry()) {
             log.warn("Batch of {} not indexed: {}", documents.size(), outcome.problem());
             return false;
         }
+        Set<String> refused = new HashSet<>();
         for (ElasticsearchBulkWriter.Rejected r : outcome.rejected()) {
             log.warn("Elasticsearch rejected {} (HTTP {}): {}", r.id(), r.status(), r.reason());
+            refused.add(r.id());
+        }
+        metrics.bulkWrite(took, documents.size() - outcome.rejected().size(), outcome.rejected().size());
+        long indexedAt = System.currentTimeMillis();
+        for (int i = 0; i < documents.size(); i++) {
+            if (!refused.contains(documents.get(i).id())) {
+                metrics.endToEnd(sources.get(i).topic(), sources.get(i).timestamp(), indexedAt);
+            }
         }
         log.info("Indexed {} of {} messages", documents.size() - outcome.rejected().size(), records.count());
         return true;

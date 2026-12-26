@@ -51,7 +51,9 @@ Other useful commands:
 |---|---|---|---|
 | Kafka | `localhost:9092` | kafka, all | KRaft mode, no Zookeeper. Containers use `kafka:29092`. TLS, client certificates, permissions ([Security](#security)) |
 | Elasticsearch | https://localhost:9200 | es, kafka, all | 8.17, single node, HTTPS and passwords ([details](../elasticsearch-tests/README.md#security)) |
-| Java consumer | (no port) | kafka, all | container `lab-kafka-consumer`; `.\run.ps1 logs kafka-consumer` |
+| Java consumer | (no port) | kafka, all | container `lab-kafka-consumer`; `.\run.ps1 logs kafka-consumer`. Prometheus metrics on port 9404 inside Docker only ([observability](../observability/README.md)) |
+| kafka-exporter | (no port) | kafka, all | container `lab-kafka-exporter`: topic offsets and the consumer group's lag for Prometheus. TLS with certificate `metrics` (Describe only) |
+| es-exporter | (no port) | es, kafka, all | container `lab-es-exporter`: Elasticsearch's health and index statistics for Prometheus, as user `lab-metrics` (monitor only) |
 | Kibana | http://localhost:5601 | all | HTTPS to Elasticsearch as `kibana_system`; log in as `elastic` (`elastic_password` in the lab secrets file) |
 | Kafka UI | http://localhost:8081 | all | 8081 because 8080 is often taken. TLS to Kafka with the `kafka-admin` certificate |
 

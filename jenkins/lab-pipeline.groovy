@@ -18,6 +18,7 @@
 // Evidence: the build's results and a manifest with each file's SHA-256 go, as one zip, to the S3 evidence bucket (the Python
 // side is evidence/; the bucket is set up by hand, infra/README.md). If S3 cannot take them the build is UNSTABLE.
 // The zip also holds the build's telemetry (telemetry/: tests, waits, build as data), for observability and ML.
+// The telemetry is also pushed to Pushgateway (observability/: Grafana's Test trends), with a warning if it is down.
 //
 // The job's parameters are set in Jenkins (job → Configure → This project is parameterized), not here:
 // this script never calls properties(), because that would overwrite what is configured in Jenkins.
@@ -336,6 +337,16 @@ def uploadEvidence(String suite, String prefix) {
             script: '& .\\.venv\\Scripts\\python.exe -u -m telemetry build --suite $env:LAB_SUITE; exit $LASTEXITCODE')
         if (telemetry != 0) {
             echo 'WARNING: no telemetry for this build (the reason is above); the evidence is uploaded without it'
+        } else {
+            // Observability: the build's figures to Pushgateway, for Grafana's Test trends dashboard. Optional,
+            // like the telemetry: a warning if the observability stack is not running
+            // (docs/design/stage-2-observability.md)
+            int pushed = powershell(returnStatus: true,
+                script: '& .\\.venv\\Scripts\\python.exe -u -m telemetry push --suite $env:LAB_SUITE; exit $LASTEXITCODE')
+            if (pushed != 0) {
+                echo 'WARNING: telemetry not pushed to Pushgateway (is the observability stack running? ' +
+                     '.\\run.ps1 observability up); the build carries on'
+            }
         }
     }
     String uploaded = ''

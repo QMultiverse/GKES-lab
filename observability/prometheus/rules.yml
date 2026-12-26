@@ -1,0 +1,22 @@
+# Recording rules: the queries the dashboards, alert rules and the build snapshot share, computed once.
+groups:
+  - name: lab
+    rules:
+      # How many of the lab's targets are up: 0 when the lab stack is down (alerts use it to stay quiet then)
+      - record: lab:targets_up:count
+        expr: count(up{job=~"grpc-server|kafka-consumer|kafka-exporter|es-exporter"} == 1) or vector(0)
+
+      - record: lab:grpc_requests:rate1m
+        expr: sum by (grpc_method) (rate(grpc_server_handled_total[1m]))
+
+      # Share of gRPC calls failing; NOT_FOUND is left out because the tests cause it on purpose
+      - record: lab:grpc_error_ratio:rate2m
+        expr: >
+          sum(rate(grpc_server_handled_total{grpc_code!~"OK|NOT_FOUND"}[2m]))
+          / sum(rate(grpc_server_handled_total[2m]))
+
+      - record: lab:consumer_dead_letters:increase5m
+        expr: sum by (reason) (increase(lab_consumer_dead_letters_total[5m]))
+
+      - record: lab:consumer_end_to_end_seconds:p95_5m
+        expr: histogram_quantile(0.95, sum by (le) (rate(lab_consumer_end_to_end_seconds_bucket[5m])))

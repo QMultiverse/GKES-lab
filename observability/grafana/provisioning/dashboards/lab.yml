@@ -1,0 +1,12 @@
+# The dashboards in observability/grafana/dashboards, loaded on start into the folder "GKES lab". They are code:
+# change the JSON file and review it in git; changes made in Grafana's UI are not kept.
+apiVersion: 1
+providers:
+  - name: gkes-lab
+    folder: GKES lab
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

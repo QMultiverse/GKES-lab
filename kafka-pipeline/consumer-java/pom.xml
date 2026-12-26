@@ -20,6 +20,7 @@
         <jackson.version>2.23.1</jackson.version>
         <slf4j.version>2.0.20</slf4j.version>
         <junit.version>5.13.4</junit.version>
+        <micrometer.version>1.18.1</micrometer.version>
     </properties>
 
     <dependencies>
@@ -43,6 +44,17 @@
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-simple</artifactId>
             <version>${slf4j.version}</version>
+        </dependency>
+        <!-- Prometheus metrics (observability): counters, histograms, the Kafka client's and the JVM's metrics -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+            <version>${micrometer.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+            <version>${micrometer.version}</version>
         </dependency>
 
         <dependency>

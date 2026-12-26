@@ -64,6 +64,8 @@ def problems(doc):
     if not isinstance(build, dict):
         return found + ["build is missing"]
     found += _fields(build, BUILD_FIELDS, "build")
+    from telemetry import snapshot  # its own rules: known keys, numbers zero or more, reasons with counts
+    found += snapshot.problems(build.get("service_metrics"))
     key = xray_key_pattern()
     for name, spec in (("tests", TEST_FIELDS), ("waits", WAIT_FIELDS)):
         records = doc.get(name)

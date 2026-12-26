@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'generated'))
 import employee_pb2
 import employee_pb2_grpc
 
+import grpc_metrics
 from kafka_publisher import NullPublisher, create_publisher
 
 CERT_DIR = Path(os.environ.get('LAB_CERT_DIR') or Path(__file__).resolve().parents[2] / 'certs')
@@ -226,7 +227,9 @@ def serve(port=None):
     """Start the gRPC server (port from GRPC_PORT, default 50051)"""
     port = port or int(os.environ.get('GRPC_PORT', '50051'))
     publisher = create_publisher()
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
+    # Every call is counted and timed for Prometheus (grpc_metrics.py; served on 127.0.0.1:9464)
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=10),
+                         interceptors=[grpc_metrics.MetricsInterceptor()])
     employee_pb2_grpc.add_EmployeeServiceServicer_to_server(
         EmployeeServicer(publisher), server
     )
@@ -234,7 +237,9 @@ def serve(port=None):
     server_address = f'[::]:{port}'
     server.add_secure_port(server_address, server_credentials())
     
-    print(f'Starting gRPC server on {server_address} (mTLS, certificates from {CERT_DIR})')
+    metrics_port = grpc_metrics.start_endpoint()
+    print(f'Starting gRPC server on {server_address} (mTLS, certificates from {CERT_DIR}); metrics: '
+          f'{f"http://127.0.0.1:{metrics_port}/metrics" if metrics_port else "off"}')
     server.start()
     print('Server started successfully!')
     

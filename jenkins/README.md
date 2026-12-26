@@ -120,6 +120,10 @@ a value (as the Kafka step added `kibana_password` and `kafka_hmac_key`), `.\run
 file, keeping the others, and the file must be uploaded again (Credentials → `lab-secrets` → Update), or
 builds stop with "... is missing from ...: run .\run.ps1 secrets to add it".
 
+Observability added two values, `es_metrics_password` and `grafana_admin_password`. They are optional: with an
+older file the builds still run, but es-init does not create the user `lab-metrics`, so Prometheus gets no
+Elasticsearch figures from Jenkins' builds. Upload the file again once `.\run.ps1 secrets` has added them.
+
 ### Xray project setup
 - A test type named **`Robot`** of kind **Unstructured** (Xray project settings → Test Types)
 - The Test Environments used by `LAB_ENVIRONMENT` (`squad`, `SI`). Xray's results import does not create them;
@@ -131,6 +135,19 @@ as one zip per build, to an S3 bucket, set up once by hand: [infra/README.md](..
 with password: the access key id and secret of the `lab-jenkins-evidence` user) and, under Manage Jenkins →
 System → Global properties → Environment variables, **`EVIDENCE_BUCKET`** and **`EVIDENCE_REGION`**. Without
 `EVIDENCE_BUCKET` the builds skip the upload.
+
+### 3d. Observability (optional)
+Prometheus, Pushgateway and Grafana run on this PC next to Jenkins, always on: `.\run.ps1 observability up`, once
+([observability/README.md](../observability/README.md)). Nothing to set in Jenkins. While they run:
+- Prometheus collects the metrics of each build's lab stack (gRPC server, consumer, Kafka and Elasticsearch
+  exporters) every 5 s;
+- the telemetry step asks Prometheus what the services did during the run and keeps it in `telemetry.json`
+  (`service_metrics`, in the evidence zip);
+- after the telemetry, `python -m telemetry push` sends the build's figures to Pushgateway, for Grafana's Test
+  trends dashboard (grouped by job). Both happen in the evidence step, so only when `EVIDENCE_BUCKET` is set.
+
+When the observability stack is down, a build logs "service_metrics is null" and "WARNING: telemetry not pushed"
+and carries on: its result never depends on observability.
 
 ### 4. The repository
 The jobs check the code out from GitHub: https://github.com/QMultiverse/GKES-lab (public, so no

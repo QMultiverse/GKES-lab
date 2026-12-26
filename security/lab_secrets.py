@@ -14,6 +14,9 @@ as an environment variable, so no password is written into the repository, a Rob
     kibana_password        user kibana_system: Kibana's own connection to Elasticsearch
     kafka_hmac_key         the shared secret Kafka messages are signed with (HMAC-SHA256): producers sign, the
                            Java consumer checks
+    es_metrics_password    user lab-metrics: the Elasticsearch exporter reads cluster and index statistics
+                           (observability; monitor only)
+    grafana_admin_password Grafana's admin login (observability/, http://127.0.0.1:3000)
 
 Values already in the file are kept; a value missing from it (one added by a later step) is added.
 """
@@ -25,7 +28,8 @@ import secrets
 import sys
 from pathlib import Path
 
-KEYS = ("elastic_password", "es_consumer_password", "es_tests_password", "kibana_password", "kafka_hmac_key")
+KEYS = ("elastic_password", "es_consumer_password", "es_tests_password", "kibana_password", "kafka_hmac_key",
+        "es_metrics_password", "grafana_admin_password")
 
 
 def read_value(key):

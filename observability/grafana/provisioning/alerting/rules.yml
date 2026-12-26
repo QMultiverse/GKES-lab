@@ -1,0 +1,146 @@
+# The lab's alert rules (docs/design/stage-2-observability.md, section 7), loaded on start. They show in
+# Grafana's alert list and on the dashboards; no contact point is set, so no notification leaves the PC.
+# Each rule: A is the Prometheus query, C the threshold on it.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: lab
+    folder: GKES lab
+    interval: 30s
+    rules:
+      # A container that was up in the last 10 minutes stopped while the rest of the lab is still up. Quiet when
+      # the whole lab stops (a Jenkins build's cleanup) and for targets a partial run never starts. The gRPC
+      # server is left out: each run starts and stops it on purpose.
+      - uid: lab-target-down
+        title: Lab container stopped
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: >
+                (1 - up{job=~"kafka-consumer|kafka-exporter|es-exporter"}) > 0
+                and max_over_time(up{job=~"kafka-consumer|kafka-exporter|es-exporter"}[10m]) == 1
+                and on() (lab:targets_up:count > 0)
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+        for: 1m
+        noDataState: OK
+        execErrState: Error
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.job }} stopped while the rest of the lab is running"
+
+      # A test run makes 4 dead letters on purpose: more than 10 in 5 minutes means messages are being refused
+      - uid: lab-dead-letters-rising
+        title: Dead letters rising
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 300, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: sum(increase(lab_consumer_dead_letters_total[5m]))
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [10]}
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        labels: {severity: warning}
+        annotations:
+          summary: "More than 10 messages went to pipeline-dead-letter in 5 minutes"
+
+      - uid: lab-consumer-behind
+        title: Consumer falling behind
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 300, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: sum(kafka_consumergroup_lag_sum{consumergroup="kafka-es-consumer"})
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [100]}
+        for: 2m
+        noDataState: OK
+        execErrState: Error
+        labels: {severity: warning}
+        annotations:
+          summary: "The consumer group kafka-es-consumer is more than 100 messages behind"
+
+      - uid: lab-grpc-errors
+        title: gRPC calls failing
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 300, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: lab:grpc_error_ratio:rate2m
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0.2]}
+        for: 2m
+        noDataState: OK
+        execErrState: Error
+        labels: {severity: critical}
+        annotations:
+          summary: "More than 20% of gRPC calls fail (NOT_FOUND not counted)"
+
+      - uid: lab-es-red
+        title: Elasticsearch unhealthy
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 300, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: max(elasticsearch_cluster_health_status{color="red"})
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+        for: 1m
+        noDataState: OK
+        execErrState: Error
+        labels: {severity: critical}
+        annotations:
+          summary: "Elasticsearch's cluster status is red: writes will fail"

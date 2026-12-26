@@ -105,6 +105,10 @@ class TelemetryTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"XRAY_PROJECT_KEY": "SCRUM", "PARALLEL_TESTS": "4"})
         env.start()
         self.addCleanup(env.stop)
+        # No Prometheus in unit tests: the snapshot has its own (test_observability.py)
+        no_prometheus = mock.patch("telemetry.snapshot.take", return_value=(None, "no Prometheus in tests"))
+        no_prometheus.start()
+        self.addCleanup(no_prometheus.stop)
         self.doc = build.from_output_xml(OUTPUT_XML.encode("utf-8"), "all/output.xml", INFO, "SCRUM-130", 4)
 
     def entry(self, test_id):
@@ -213,7 +217,8 @@ class TelemetryTest(unittest.TestCase):
             return build.write("all", self.results)
 
     def test_write_puts_telemetry_next_to_the_results(self):
-        path, doc = self.write()
+        path, doc, note = self.write()
+        self.assertEqual(note, "no Prometheus in tests")
         self.assertEqual(path, self.results / "all" / "telemetry.json")
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), doc)
         self.assertEqual(doc["build"]["xray_test_execution"], "SCRUM-130")

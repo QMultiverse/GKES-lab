@@ -35,6 +35,8 @@
                              folder holding manifest.json; see infra\README.md)
   telemetry <suite|zip|folder>  build a suite's telemetry from its last results (results\<suite>\telemetry.json),
                              or summarise the telemetry in a downloaded evidence zip or a folder of zips
+  observability <up|down|status|check>  Prometheus, Pushgateway and Grafana (observability\README.md):
+                             start (and leave running), stop, show the targets, or check the configuration
 #>
 param(
     [Parameter(Position = 0)] [string] $Command = "help",
@@ -112,11 +114,17 @@ function Import-LabSecrets([bool] $Required = $false) {
     $values = Get-Content $file -Raw -Encoding UTF8 | ConvertFrom-Json
     $names = [ordered]@{ ELASTIC_PASSWORD = "elastic_password"; ES_CONSUMER_PASSWORD = "es_consumer_password"
                          ES_TESTS_PASSWORD = "es_tests_password"; KIBANA_PASSWORD = "kibana_password"
-                         KAFKA_HMAC_SECRET = "kafka_hmac_key" }
+                         KAFKA_HMAC_SECRET = "kafka_hmac_key"; ES_METRICS_PASSWORD = "es_metrics_password"
+                         GRAFANA_ADMIN_PASSWORD = "grafana_admin_password" }
+    # Observability's (stage 2) are optional: a secrets file from before them (e.g. Jenkins' lab-secrets) still
+    # works; without es_metrics_password the Elasticsearch exporter is simply not allowed in
+    $optional = @("ES_METRICS_PASSWORD", "GRAFANA_ADMIN_PASSWORD")
     foreach ($name in $names.Keys) {
         $value = $values.($names[$name])
         if ($value) { Set-Item -Path "Env:$name" -Value $value }
-        elseif ($Required) { throw "$($names[$name]) is missing from $($file): run .\run.ps1 secrets to add it." }
+        elseif ($Required -and $name -notin $optional) {
+            throw "$($names[$name]) is missing from $($file): run .\run.ps1 secrets to add it."
+        }
     }
 }
 
@@ -140,8 +148,19 @@ function Test-Port([int] $Port) {
     try { return $client.ConnectAsync("localhost", $Port).Wait(500) } catch { return $false } finally { $client.Dispose() }
 }
 
+# The Docker network the lab's metrics endpoints and the observability stack (observability/) share. Created once
+# and owned by neither project, so stopping the lab never disturbs Prometheus
+function Initialize-ObservabilityNetwork {
+    # ls, not inspect: inspect writes an error for a missing network, which PowerShell 5.1 turns into a failure
+    if (-not (docker network ls -q --filter "name=^lab-observability$")) {
+        docker network create lab-observability | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not create the Docker network lab-observability" }
+    }
+}
+
 function Start-Stack([string] $Group) {
     if ($Group -notin @("es", "kafka", "all")) { throw "Unknown group '$Group': use es, kafka or all." }
+    Initialize-ObservabilityNetwork
     # Elasticsearch mounts certificate files (Docker would create empty folders for missing ones) and needs the
     # passwords
     Update-Certs
@@ -176,6 +195,7 @@ function Update-KafkaClient {
 
 function Start-KafkaOnly {
     Write-Step "Starting Kafka only (Elasticsearch is skipped)"
+    Initialize-ObservabilityNetwork
     Update-Certs
     $recreate = @(Get-StaleCertsArgs)  # @(): a one-item list would come back as a plain string
     docker compose --profile kafka up -d --wait @recreate kafka kafka-init | Out-Host
@@ -235,6 +255,23 @@ function Start-BackgroundGrpcServer([bool] $WithKafka) {
     Write-Step "gRPC server started in the background on port $GrpcPort with mTLS (process $($created.ProcessId), Kafka: $WithKafka)"
 }
 
+# With the observability stack running, let Prometheus collect the gRPC server's final counts before it stops: a
+# 1-second suite would otherwise often end between two scrapes (every 5 s). At most 7 s; nothing without Prometheus
+function Wait-GrpcMetricsScraped {
+    if (-not (Test-Port 9090)) { return }
+    $since = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000
+    # timestamp() of a plain selector is the scrape's time (of an expression, it would be the query's own time)
+    $query = [uri]::EscapeDataString('timestamp(up{job="grpc-server"})')
+    $deadline = (Get-Date).AddSeconds(7)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $result = (Invoke-RestMethod "http://127.0.0.1:9090/api/v1/query?query=$query" -TimeoutSec 2).data.result
+            if ($result -and [double]$result[0].value[1] -ge $since) { return }
+        } catch { return }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
 function Stop-BackgroundGrpcServer {
     if (-not (Test-Path $GrpcPidFile)) { return }
     $id = [int](Get-Content $GrpcPidFile -Raw)
@@ -242,6 +279,7 @@ function Stop-BackgroundGrpcServer {
     $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -eq "cmd.exe" -and $_.CommandLine -like "*employee_server.py*" }
     if ($proc) {
+        Wait-GrpcMetricsScraped
         taskkill /PID $id /T /F | Out-Null  # cmd and the Python server under it
         Write-Step "gRPC server stopped (process $id)"
     }
@@ -262,6 +300,7 @@ function Start-Services {
 
 function Stop-GrpcServer($Proc) {
     if ($Proc -and -not $Proc.HasExited) {
+        Wait-GrpcMetricsScraped
         Stop-Process -Id $Proc.Id -Force | Out-Null
         Write-Step "gRPC server stopped (process $($Proc.Id))"
     }
@@ -452,10 +491,62 @@ function Show-Telemetry([string] $Target) {
     if (-not $Target) { throw "Say which: a suite (grpc, es, kafka, e2e, all), an evidence zip, or a folder of zips." }
     if ($Target -in @("grpc", "es", "kafka", "e2e", "all")) {
         & $Py -m telemetry build --suite $Target | Out-Host
+        # With the observability stack running, Grafana's Test trends shows it too (as job "local")
+        if ($LASTEXITCODE -eq 0 -and (Test-Port 9091)) { & $Py -m telemetry push --suite $Target | Out-Host }
     } else {
         & $Py -m telemetry summary $Target | Out-Host
     }
     if ($LASTEXITCODE -ne 0) { throw "Telemetry failed: see the line above" }
+}
+
+# Observability (docs/design/stage-2-observability.md): the always-on Prometheus, Pushgateway and Grafana of
+# observability\docker-compose.yml, a Docker project of their own (lab-observability)
+$ObservabilityCompose = Join-Path $Root "observability\docker-compose.yml"
+$PrometheusImage = "prom/prometheus:v3.17.0"
+
+function Invoke-Observability([string] $Action) {
+    # docker compose needs Grafana's password for every command on this project, not only "up"
+    Import-LabSecrets ($Action -eq "up")
+    switch ($Action) {
+        "up" {
+            if (-not $env:GRAFANA_ADMIN_PASSWORD) {
+                throw "grafana_admin_password is missing from the lab secrets file: run .\run.ps1 secrets to add it."
+            }
+            Test-ObservabilityConfig
+            Initialize-ObservabilityNetwork
+            Write-Step "Starting Prometheus, Pushgateway and Grafana (they keep running; stop: observability down)"
+            docker compose -f $ObservabilityCompose up -d --wait | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "The observability stack did not start: docker compose -f observability\docker-compose.yml logs" }
+            Write-Host "Grafana     http://127.0.0.1:3000  (user admin; password: grafana_admin_password in the lab secrets file)"
+            Write-Host "Prometheus  http://127.0.0.1:9090/targets"
+            Write-Host "Pushgateway http://127.0.0.1:9091"
+        }
+        "down" { docker compose -f $ObservabilityCompose down | Out-Host }  # the volumes (30 days of data) stay
+        "status" {
+            docker compose -f $ObservabilityCompose ps | Out-Host
+            if (-not (Test-Port 9090)) { Write-Host "Prometheus is not running: .\run.ps1 observability up"; return }
+            $targets = (Invoke-RestMethod "http://127.0.0.1:9090/api/v1/targets?state=active").data.activeTargets
+            Write-Host ""
+            foreach ($t in $targets | Sort-Object { $_.labels.job }) {
+                $why = if ($t.lastError) { "  ($($t.lastError))" } else { "" }
+                "{0,-16} {1,-5} {2}{3}" -f $t.labels.job, $t.health, $t.scrapeUrl, $why
+            }
+            Write-Host "(the lab's targets are down whenever the lab stack or the gRPC server is: that is expected)"
+        }
+        "check" { Test-ObservabilityConfig; Write-Host "Observability configuration OK" }
+        default { throw "Say which: observability up, down, status or check." }
+    }
+}
+
+# Prometheus' configuration and rules (promtool, in the Prometheus image) and the dashboards (made from
+# observability\grafana\make_dashboards.py and not edited by hand)
+function Test-ObservabilityConfig {
+    Assert-Venv
+    $config = Join-Path $Root "observability\prometheus"
+    docker run --rm --entrypoint promtool -v "${config}:/etc/prometheus:ro" $PrometheusImage check config /etc/prometheus/prometheus.yml | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Prometheus' configuration has errors (above)" }
+    & $Py (Join-Path $Root "observability\grafana\make_dashboards.py") --check | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "The dashboards differ from make_dashboards.py (above)" }
 }
 
 function Test-Evidence([string] $Path) {
@@ -583,6 +674,7 @@ switch ($Command) {
     "evidence-preview" { Assert-Venv; Show-EvidencePreview $Target }
     "evidence-verify" { Assert-Venv; Test-Evidence $Target }
     "telemetry" { Assert-Venv; Show-Telemetry $Target }
+    "observability" { Invoke-Observability $Target }
     "xray-create" { Assert-Venv; New-XrayTests $Target }
-    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 38) | Select-Object -Skip 1 -First 36 }
+    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 40) | Select-Object -Skip 1 -First 38 }
 }

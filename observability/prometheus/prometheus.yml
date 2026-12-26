@@ -1,0 +1,40 @@
+# What Prometheus collects (observability/docker-compose.yml). Every 5 s, so a 3-minute test run gives enough
+# points. The lab's targets are down whenever the lab stack is: that is expected, not an error.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules.yml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Each build's test telemetry, pushed by "python -m telemetry push": keep the job label it was pushed with
+  # (the Jenkins job, e.g. lab-all, or local)
+  - job_name: pushgateway
+    honor_labels: true
+    static_configs:
+      - targets: ["pushgateway:9091"]
+
+  # The gRPC server runs on Windows, not in Docker: its metrics listen on 127.0.0.1:9464, reached from here
+  # through host.docker.internal
+  - job_name: grpc-server
+    static_configs:
+      - targets: ["host.docker.internal:9464"]
+
+  - job_name: kafka-consumer
+    static_configs:
+      - targets: ["lab-kafka-consumer:9404"]
+
+  - job_name: kafka-exporter
+    static_configs:
+      - targets: ["lab-kafka-exporter:9308"]
+
+  # Each scrape asks Elasticsearch for its statistics: every 10 s is enough
+  - job_name: es-exporter
+    scrape_interval: 10s
+    static_configs:
+      - targets: ["lab-es-exporter:9114"]

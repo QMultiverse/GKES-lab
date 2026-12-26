@@ -3,11 +3,15 @@ Build telemetry (design: docs/design/stage-1-build-telemetry.md).
 
     python -m telemetry build --suite all     write results/<suite>/telemetry.json from results/<suite>/output.xml
                                               (Jenkins runs it before the evidence upload, which zips it)
+    python -m telemetry push --suite all      send results/<suite>/telemetry.json to Pushgateway (observability:
+                                              Grafana's Test trends dashboard)
     python -m telemetry summary TARGET        summarise telemetry: TARGET is a suite (its last results), an
                                               evidence zip, a telemetry.json, or a folder of zips
 
 build exits 1, writing nothing, when the results cannot be read or the telemetry breaks its contract: Jenkins
-then warns and uploads the evidence without it.
+then warns and uploads the evidence without it. It asks Prometheus (PROMETHEUS_URL, default 127.0.0.1:9090)
+what the services did during the run; if it is not running, service_metrics is null. push exits 1 when
+Pushgateway (PUSHGATEWAY_URL, default 127.0.0.1:9091) does not answer: Jenkins warns and carries on.
 """
 
 import argparse
@@ -16,7 +20,7 @@ import statistics
 import sys
 from pathlib import Path
 
-from telemetry import build, read
+from telemetry import build, push, read, snapshot
 from telemetry.contract import TelemetryError, check
 
 SUITES = ["grpc", "es", "kafka", "e2e", "all"]
@@ -80,11 +84,31 @@ def summary_lines(docs):
 
 
 def cmd_build(args):
-    target, doc = build.write(args.suite)
+    target, doc, note = build.write(args.suite)
     print(f"Telemetry: {len(doc['tests'])} tests, {len(doc['waits'])} waits, contract checked; written to "
           f"{target.relative_to(target.parents[2]).as_posix()} (zipped with the evidence)")
     for line in summary_lines([doc])[1:]:
         print(line)
+    metrics = doc["build"]["service_metrics"]
+    if metrics:
+        print(f"  services over the last {metrics['window_s']} s: {snapshot.describe(metrics)}")
+    else:
+        print(f"  services: no figures, so service_metrics is null ({note}); start the observability stack "
+              "to have them")
+    return 0
+
+
+def cmd_push(args):
+    from evidence import bundle
+
+    source = bundle.RESULTS / args.suite / build.FILE_NAME
+    if not source.exists():
+        raise TelemetryError(f"{source} not found: run python -m telemetry build --suite {args.suite} first")
+    doc = json.loads(source.read_text(encoding="utf-8"))
+    check(doc)
+    gateway, job = push.push(doc)
+    print(f"Pushed {doc['build']['job']} #{doc['build']['build']} to {gateway} (job {job}): "
+          f"{len(doc['tests'])} test times, {len({w['keyword'] for w in doc['waits']})} wait keywords")
     return 0
 
 
@@ -106,13 +130,15 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     b = sub.add_parser("build", help="write results/<suite>/telemetry.json")
     b.add_argument("--suite", required=True, choices=SUITES)
+    p = sub.add_parser("push", help="send results/<suite>/telemetry.json to Pushgateway")
+    p.add_argument("--suite", required=True, choices=SUITES)
     s = sub.add_parser("summary", help="summarise telemetry")
     s.add_argument("target", help="a suite, an evidence zip, a telemetry.json, or a folder of zips")
     args = parser.parse_args(argv)
     try:
-        return {"build": cmd_build, "summary": cmd_summary}[args.command](args)
+        return {"build": cmd_build, "push": cmd_push, "summary": cmd_summary}[args.command](args)
     except (TelemetryError, OSError, ValueError) as error:
-        label = "Telemetry not written" if args.command == "build" else "ERROR"
+        label = {"build": "Telemetry not written", "push": "Telemetry not pushed"}.get(args.command, "ERROR")
         print(f"{label}: {error}", file=sys.stderr)
         return 1
 

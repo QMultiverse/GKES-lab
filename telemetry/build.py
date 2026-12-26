@@ -5,7 +5,8 @@ A build's telemetry, from its Robot output.xml alone:
     waits   one entry per innermost "Wait ..." keyword: the time the pipeline took to deliver what the test waited
             for (e.g. Kafka -> consumer -> Elasticsearch), and how many checks it needed
     build   totals, durations per suite, the Pabot setting, the Xray Test Execution, Robot's version; and
-            service_metrics, kept for the Prometheus summary of observability (stage 2)
+            service_metrics: what the services did during the run, asked of Prometheus (snapshot.py), or null
+            when the observability stack is not running
 
 Written to results/<suite>/telemetry.json, where the evidence package zips it with the rest of the results.
 """
@@ -155,13 +156,15 @@ def parallel_tests():
     return int(value) if value.isdigit() else None
 
 
-def write(suite, results=None):
+def write(suite, results=None, snapshot=None):
     """
-    Builds results/<suite>/telemetry.json from results/<suite>/output.xml and returns (path, document). An old
-    file is removed first, so a failed run never leaves an earlier build's telemetry to be uploaded. Raises
-    TelemetryError (and writes nothing) when the output cannot be read or breaks the contract.
+    Builds results/<suite>/telemetry.json from results/<suite>/output.xml and returns (path, document, note). An
+    old file is removed first, so a failed run never leaves an earlier build's telemetry to be uploaded. Raises
+    TelemetryError (and writes nothing) when the output cannot be read or breaks the contract. note says why
+    service_metrics is null, when it is.
     """
     from evidence import bundle  # the build's identity and Xray execution, exactly as the evidence has them
+    from telemetry import snapshot as service_snapshot
 
     results = results or bundle.RESULTS
     folder = results / suite
@@ -172,6 +175,7 @@ def write(suite, results=None):
         raise TelemetryError(f"{output} not found: did the tests run?")
     doc = from_output_xml(output.read_bytes(), f"{suite}/output.xml", bundle.build_info(),
                           bundle.xray_execution(suite, results), parallel_tests())
+    doc["build"]["service_metrics"], note = (snapshot or service_snapshot.take)(doc["build"]["started"])
     check(doc)
     target.write_text(json.dumps(doc, indent=1), encoding="utf-8")
-    return target, doc
+    return target, doc, note

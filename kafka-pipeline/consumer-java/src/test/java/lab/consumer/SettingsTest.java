@@ -32,6 +32,12 @@ class SettingsTest {
         assertNull(settings.elasticsearchUsername());
         assertNull(settings.elasticsearchPassword());
         assertNull(settings.elasticsearchCaCert());
+        assertEquals(0, settings.metricsPort(), "metrics off unless METRICS_PORT is set");
+    }
+
+    @Test
+    void theMetricsPortComesFromTheEnvironment() {
+        assertEquals(9404, Settings.from(Map.of("METRICS_PORT", " 9404 ")).metricsPort());
     }
 
     @Test

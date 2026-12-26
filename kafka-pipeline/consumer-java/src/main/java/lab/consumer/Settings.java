@@ -17,6 +17,8 @@ import java.util.Map;
  * KAFKA_SSL_KEYSTORE (this consumer's private key and certificate in one PEM file: its identity for Kafka's
  * permissions). Messages: KAFKA_HMAC_SECRET (the signing secret), MAX_MESSAGE_AGE_SECONDS (default 300) and
  * DEAD_LETTER_TOPIC (where messages that fail the check go).
+ *
+ * Observability: METRICS_PORT, where Prometheus metrics are served (0, the default outside Docker, turns them off).
  */
 public record Settings(
         String bootstrapServers,
@@ -32,7 +34,8 @@ public record Settings(
         Path kafkaSslKeystore,
         String hmacSecret,
         Duration maxMessageAge,
-        String deadLetterTopic) {
+        String deadLetterTopic,
+        int metricsPort) {
 
     static final String DEFAULT_TOPICS = "employee-events,system-logs,user-actions,grpc-employee-events";
 
@@ -62,7 +65,8 @@ return new Settings(
                 keystore == null ? null : Path.of(keystore),
                 blankToNull(env.get("KAFKA_HMAC_SECRET")),
                 Duration.ofSeconds(Long.parseLong(env.getOrDefault("MAX_MESSAGE_AGE_SECONDS", "300"))),
-                env.getOrDefault("DEAD_LETTER_TOPIC", "pipeline-dead-letter"));
+                env.getOrDefault("DEAD_LETTER_TOPIC", "pipeline-dead-letter"),
+                Integer.parseInt(env.getOrDefault("METRICS_PORT", "0").trim()));
     }
 
     /** Never shows the password or the signing secret, so the settings can be logged safely. */
@@ -74,7 +78,8 @@ return new Settings(
                 + ", elasticsearchCaCert=" + elasticsearchCaCert + ", readyFile=" + readyFile
                 + ", kafkaSecurityProtocol=" + kafkaSecurityProtocol + ", kafkaSslCaCert=" + kafkaSslCaCert
                 + ", kafkaSslKeystore=" + kafkaSslKeystore + ", hmacSecret=" + (hmacSecret == null ? "none" : "***")
-                + ", maxMessageAge=" + maxMessageAge + ", deadLetterTopic=" + deadLetterTopic + "]";
+                + ", maxMessageAge=" + maxMessageAge + ", deadLetterTopic=" + deadLetterTopic
+                + ", metricsPort=" + metricsPort + "]";
     }
 
     private static String blankToNull(String value) {

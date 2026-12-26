@@ -11,6 +11,10 @@
 #                  messages signed with HMAC (the consumer sends unsigned or tampered ones to pipeline-dead-letter)
 # The passwords and the signing secret come from environment variables that run.ps1 sets from the lab secrets
 # file (".\run.ps1 secrets", outside the repository): start the stack through run.ps1, not "docker compose up".
+#
+# Observability (docs/design/stage-2-observability.md): the Java consumer and two exporters (kafka-exporter,
+# es-exporter) serve metrics on the Docker network lab-observability, where the always-on Prometheus of
+# observability/docker-compose.yml collects them. run.ps1 creates that network; no metrics port is published.
 
 name: grpc-kafka-elasticsearch-lab
 
@@ -129,6 +133,10 @@ services:
             --operation Create --topic employee-events --topic system-logs --topic user-actions
         $$A --allow-principal User:robot-tests --operation Read --operation Describe --topic pipeline-dead-letter
         $$A --allow-principal User:robot-tests --operation Read --group robot- --resource-pattern-type prefixed
+        # kafka-exporter (observability): sees offsets and the consumer group's lag, nothing more
+        $$A --allow-principal User:metrics --operation Describe \
+            --topic employee-events --topic system-logs --topic user-actions --topic grpc-employee-events \
+            --topic pipeline-dead-letter --group kafka-es-consumer
         echo "Topics and permissions in place"
     environment:
       KAFKA_HEAP_OPTS: "-Xmx128m"
@@ -146,6 +154,8 @@ services:
   #   kafka-consumer  write kafka-messages-* and put its index template          (the Java consumer)
   #   robot-tests     everything on test-employee-index*, read kafka-messages-*  (the Robot tests)
   #   kibana_system   built in: Kibana's own connection (only its password is set here)
+  #   lab-metrics     monitor only: the Elasticsearch exporter (observability); skipped when the secrets file
+  #                   has no es_metrics_password (one made before observability)
   es-init:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
     container_name: lab-es-init
@@ -171,11 +181,19 @@ services:
         put user/kafka-consumer "{\"password\": \"$$ES_CONSUMER_PASSWORD\", \"roles\": [\"lab_consumer\"]}"
         put user/robot-tests "{\"password\": \"$$ES_TESTS_PASSWORD\", \"roles\": [\"lab_tests\"]}"
         put user/kibana_system/_password "{\"password\": \"$$KIBANA_PASSWORD\"}"
+        if [ -n "$$ES_METRICS_PASSWORD" ]; then
+          put role/lab_metrics '{"cluster": ["monitor"],
+            "indices": [{"names": ["kafka-messages-*", "test-employee-index*"], "privileges": ["monitor"]}]}'
+          put user/lab-metrics "{\"password\": \"$$ES_METRICS_PASSWORD\", \"roles\": [\"lab_metrics\"]}"
+        else
+          echo "No es_metrics_password in the secrets file: user lab-metrics not created (the exporter is refused)"
+        fi
     environment:
       ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:-}
       ES_CONSUMER_PASSWORD: ${ES_CONSUMER_PASSWORD:-}
       ES_TESTS_PASSWORD: ${ES_TESTS_PASSWORD:-}
       KIBANA_PASSWORD: ${KIBANA_PASSWORD:-}
+      ES_METRICS_PASSWORD: ${ES_METRICS_PASSWORD:-}
     volumes:
       - ./certs/ca.crt:/certs/ca.crt:ro
     restart: "no"
@@ -208,9 +226,58 @@ services:
       ELASTICSEARCH_CA_CERT: /certs/ca.crt
       ELASTICSEARCH_USERNAME: kafka-consumer
       ELASTICSEARCH_PASSWORD: ${ES_CONSUMER_PASSWORD:-}
+      # Prometheus metrics on http://lab-kafka-consumer:9404/metrics, inside Docker only (0 turns them off)
+      METRICS_PORT: "9404"
     volumes:
       - ./certs/ca.crt:/certs/ca.crt:ro
       - ./certs/kafka-consumer.pem:/certs/kafka-consumer.pem:ro
+    networks: [default, lab-observability]
+
+  # Observability: Kafka's topics and the consumer group's lag, seen from outside the consumer (so the lag still
+  # shows when the consumer stops). TLS with its own certificate "metrics", whose ACLs allow Describe only.
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.12.0
+    container_name: lab-kafka-exporter
+    profiles: ["kafka", "all"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    command:
+      - --kafka.server=kafka:29092
+      - --kafka.version=3.9.0
+      - --tls.enabled
+      - --tls.server-name=kafka
+      - --tls.ca-file=/certs/ca.crt
+      - --tls.cert-file=/certs/metrics.crt
+      - --tls.key-file=/certs/metrics.key
+      - --topic.filter=^(employee-events|system-logs|user-actions|grpc-employee-events|pipeline-dead-letter)$$
+      - --group.filter=^kafka-es-consumer$$
+    volumes:
+      - ./certs/ca.crt:/certs/ca.crt:ro
+      - ./certs/metrics.crt:/certs/metrics.crt:ro
+      - ./certs/metrics.key:/certs/metrics.key:ro
+    networks: [default, lab-observability]
+
+  # Observability: Elasticsearch's health, document counts and indexing rates. HTTPS, checking the lab CA, as
+  # user lab-metrics (monitor only; es-init creates it).
+  es-exporter:
+    image: prometheuscommunity/elasticsearch-exporter:v1.11.0
+    container_name: lab-es-exporter
+    profiles: ["es", "kafka", "all"]
+    depends_on:
+      es-init:
+        condition: service_completed_successfully
+    command:
+      - --es.uri=https://elasticsearch:9200
+      - --es.ca=/certs/ca.crt
+      - --es.indices
+      - --es.timeout=10s
+    environment:
+      ES_USERNAME: lab-metrics
+      ES_PASSWORD: ${ES_METRICS_PASSWORD:-}
+    volumes:
+      - ./certs/ca.crt:/certs/ca.crt:ro
+    networks: [default, lab-observability]
 
   kibana:
     image: docker.elastic.co/kibana/kibana:8.17.0
@@ -257,3 +324,9 @@ services:
 volumes:
   es-data:
   kafka-data:
+
+networks:
+  # Shared with observability/docker-compose.yml; created by run.ps1 (Initialize-ObservabilityNetwork)
+  lab-observability:
+    name: lab-observability
+    external: true

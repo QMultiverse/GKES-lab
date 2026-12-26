@@ -23,3 +23,6 @@ robotframework-pabot==5.3.0
 
 # Build evidence in AWS S3 (python -m evidence; only Jenkins uploads, see infra/README.md)
 boto3==1.45.8
+
+# Observability: the gRPC service's metrics and the build telemetry pushed to Pushgateway (observability/)
+prometheus_client==0.27.0

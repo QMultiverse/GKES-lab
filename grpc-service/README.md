@@ -127,6 +127,14 @@ as without it and logs a warning.
 The server handles requests on several threads: all reads and changes of the employees go through one lock,
 and listing and streaming work on a copy, so parallel requests can never get the same id or break a stream.
 
+## Metrics
+
+Every call is counted and timed for Prometheus by a server interceptor (`server/grpc_metrics.py`): calls by
+method and status code, handling time, messages sent, calls in flight, and the employee events sent to Kafka.
+They are served on http://127.0.0.1:9464/metrics (this PC only; `GRPC_METRICS_PORT`, 0 turns them off), where the
+observability stack collects them ([observability/README.md](../observability/README.md)). No employee data is
+ever part of a metric. Unit tests: `.venv\Scripts\python.exe -m unittest discover -s grpc-service\tests`.
+
 ## Running tests in parallel
 
 Tests are independent of each other, so `.\run.ps1 test grpc --parallel 4` runs them in 4 processes with

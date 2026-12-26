@@ -23,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from security.clients import hmac_secret, kafka_options, sign_message  # noqa: E402
+from grpc_metrics import event_published  # noqa: E402
 
 log = logging.getLogger("employee-server.kafka")
 
@@ -35,7 +36,7 @@ class NullPublisher:
     enabled = False
 
     def publish(self, event_type, employee):
-        pass
+        event_published(event_type, "disabled")
 
     def close(self):
         pass
@@ -72,8 +73,10 @@ class KafkaEventPublisher:
             self.producer.send(self.topic, key=key, value=value,
                                headers=sign_message(self.topic, key, value, self.secret)).get(timeout=10)
             log.info("Published %s for employee %s to %s", event_type, employee.get("id"), self.topic)
+            event_published(event_type, "published")
         except Exception as exc:  # Kafka down must not break the gRPC call
             log.warning("Could not publish %s to Kafka: %s", event_type, exc)
+            event_published(event_type, "failed")
 
     def close(self):
         self.producer.close(timeout=5)

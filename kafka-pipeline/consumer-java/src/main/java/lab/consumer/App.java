@@ -38,7 +38,12 @@ public final class App {
         }
         log.info("Index template '{}' in place for kafka-messages-*", ElasticsearchBulkWriter.TEMPLATE_NAME);
 
-        KafkaToElasticsearch consumer = new KafkaToElasticsearch(settings, new EventTransformer(json), writer);
+        // Prometheus metrics first, so the observability stack sees the consumer even while it waits for Kafka
+        ConsumerMetrics metrics = new ConsumerMetrics();
+        metrics.initialise(settings.topics());
+        metrics.serve(settings.metricsPort());
+        KafkaToElasticsearch consumer = new KafkaToElasticsearch(settings, new EventTransformer(json), writer,
+                metrics);
         Thread loop = new Thread(consumer, "kafka-to-elasticsearch");
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             log.info("Stopping");
@@ -48,6 +53,7 @@ public final class App {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
+            metrics.stop();
         }));
         loop.start();
         loop.join();
