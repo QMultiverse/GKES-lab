@@ -14,7 +14,7 @@ grpc-service/
 ├── client/example_client.py         a runnable example using that client
 ├── client/GrpcEmployeeLibrary.py    the Robot Framework library
 ├── keywords/grpc.robot              reusable keywords
-└── tests/grpc_employee_tests.robot  20 test cases (5 of them security tests)
+└── tests/grpc_employee_tests.robot  18 test cases (5 of them security tests)
 ```
 
 The service is secured with **mutual TLS (mTLS)**: see [Security](#security-mutual-tls).
@@ -144,14 +144,12 @@ much faster: each process has to start Robot and connect first.
 | TC005 | modification, update | update an employee |
 | TC006 | deletion, modification | delete an employee |
 | TC007 | search, query | search one department |
-| TC008 | search, query | search several departments |
 | TC009 | streaming, advanced | server streaming returns every employee |
 | TC010 | validation, data-integrity | field values and types |
 | TC011 | error-handling, negative | a missing employee is reported as an error |
 | TC012 | creation, batch | create several employees |
 | TC013 | e2e, crud | create, read, update and delete in one flow |
-| TC014 | integrity, validation | data stays consistent across calls |
-| TC015 | performance, stress | many operations in a row |
+| TC015 | repeated | many lookups in a row, by id and in three departments |
 | TC016-TC020 | security, tls / mtls | connections without TLS or with the wrong certificates are refused |
 
 ## Keywords

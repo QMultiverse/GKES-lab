@@ -68,12 +68,13 @@ def run(Map cfg) {
                 '''
             }
 
-            // The Java Kafka -> Elasticsearch consumer: its unit tests run before any suite that needs it
-            // (run.ps1 then builds its Docker image when the suite starts the kafka group)
+            // The Java Kafka -> Elasticsearch consumer and the Java Kafka client the Kafka keywords use (one jar):
+            // the unit tests run before any suite that needs them, and "package" builds the jar the client runs
+            // from (run.ps1 then builds the consumer's Docker image when the suite starts the kafka group)
             if (suites.contains('kafka') || suites.contains('e2e')) {
                 stage('Build: consumer') {
                     try {
-                        powershell 'mvn -B -f kafka-pipeline\\consumer-java\\pom.xml clean test'
+                        powershell 'mvn -B -f kafka-pipeline\\consumer-java\\pom.xml clean package'
                     } finally {
                         junit testResults: 'kafka-pipeline/consumer-java/target/surefire-reports/*.xml',
                               allowEmptyResults: true

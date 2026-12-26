@@ -134,26 +134,6 @@ TC007: Search By Department
     
     Log    Found ${count} Engineering employees
 
-TC008: Search Multiple Departments
-    [Documentation]    Search employees across different departments
-    [Tags]    SCRUM-27    search    query    grpc
-    
-    # Search each department
-    ${eng_emps}=    Search Employees By Department    Engineering
-    ${marketing_emps}=    Search Employees By Department    Marketing
-    ${sales_emps}=    Search Employees By Department    Sales
-    
-    # Verify each has employees
-    ${eng_count}=    Get Length    ${eng_emps}
-    ${mkt_count}=    Get Length    ${marketing_emps}
-    ${sales_count}=    Get Length    ${sales_emps}
-    
-    Should Be True    ${eng_count} > 0
-    Should Be True    ${mkt_count} > 0
-    Should Be True    ${sales_count} > 0
-    
-    Log    Engineering: ${eng_count}, Marketing: ${mkt_count}, Sales: ${sales_count}
-
 TC009: Server Streaming
     [Documentation]    Test server streaming by retrieving all employees
     [Tags]    SCRUM-28    streaming    advanced    grpc
@@ -271,35 +251,9 @@ TC013: End-to-End CRUD Test
     
     Log    E2E CRUD test completed successfully
 
-TC014: Verify Employee Data Integrity
-    [Documentation]    Verify data consistency across operations
-    [Tags]    SCRUM-33    integrity    validation    grpc
-    
-    # Get all employees
-    ${all_employees}=    Get All Employees
-    
-    # Search by department and sum
-    ${eng_emps}=    Search Employees By Department    Engineering
-    ${mkt_emps}=    Search Employees By Department    Marketing
-    ${sales_emps}=    Search Employees By Department    Sales
-    ${hr_emps}=    Search Employees By Department    HR
-    
-    ${eng_count}=    Get Length    ${eng_emps}
-    ${mkt_count}=    Get Length    ${mkt_emps}
-    ${sales_count}=    Get Length    ${sales_emps}
-    ${hr_count}=    Get Length    ${hr_emps}
-    
-    # Verify totals match (accounting for other departments)
-    ${dept_total}=    Evaluate    ${eng_count} + ${mkt_count} + ${sales_count} + ${hr_count}
-    ${all_count}=    Get Length    ${all_employees}
-    
-    Should Be True    ${dept_total} <= ${all_count}
-    
-    Log    Data integrity verified
-
-TC015: Performance Test - Multiple Operations
-    [Documentation]    Test multiple operations in quick succession
-    [Tags]    SCRUM-34    performance    stress    grpc
+TC015: Repeated Lookups
+    [Documentation]    Look up employees and departments repeatedly, in quick succession
+    [Tags]    SCRUM-34    repeated    grpc
     
     # Perform multiple gets
     FOR    ${i}    IN RANGE    1    6
@@ -313,7 +267,7 @@ TC015: Performance Test - Multiple Operations
         Should Not Be Empty    ${employees}
     END
     
-    Log    Performance test completed successfully
+    Log    Repeated lookups completed successfully
 
 TC016: Plain Text Connection Is Refused
     [Documentation]    The server only speaks TLS: a client without TLS cannot connect

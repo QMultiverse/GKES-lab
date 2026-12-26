@@ -15,8 +15,9 @@ to Xray (Jira project `SCRUM`):
 Every build: **Setup → Build: consumer (kafka and e2e jobs) → Health status → Test: \<suite\> → Robot report →
 Publish to Xray → Cleanup** (`jenkins/lab-pipeline.groovy`, shared by all the jobs). `lab-all` adds **Start
 services** before the tests, and runs its four Test stages side by side inside **Tests**. See [Health check](#health-check) for how
-unhealthy services skip tests. *Build: consumer* runs the Java consumer's JUnit tests with Maven (on the
-agent's PATH) and shows them under *Test Result*; the Kafka suite then builds its Docker image. *Setup* also
+unhealthy services skip tests. *Build: consumer* runs the JUnit tests of the Java consumer and of the Java Kafka
+client the Kafka keywords use, with Maven (on the agent's PATH), shows them under *Test Result*, and packages
+the jar the client runs from; the Kafka suite then builds the consumer's Docker image. *Setup* also
 makes fresh lab certificates (`certs\`, used for the gRPC service's mutual TLS) in every build, so no certificate
 is kept between builds or stored in Jenkins.
 
@@ -26,7 +27,7 @@ so the stage view still shows which suite failed. Failed tests turn that suite's
 the other suites carry on. The results are merged (`.\run.ps1 combine`) into one Robot report and published in
 **one upload** as **one Test Execution** with all the tests, each still in its own suite's Test Set. A suite that
 produced no results at all fails the build after the rest is published. The build description shows each
-suite's result (e.g. `gRPC service 20/20, Kafka pipeline 15/15, ...`) and the Test Execution.
+suite's result (e.g. `gRPC service 18/18, Kafka pipeline 21/21, ...`) and the Test Execution.
 
 Within a suite, `PARALLEL_TESTS` sets how many tests run at the same time (Pabot; see [Parameters](#parameters)).
 The tests are written to be independent of each other; the end-to-end tests are the exception (E2E002 and E2E003
@@ -188,13 +189,13 @@ tagged `healthcheck` (the suites' TC001):
 
 | Tests | Service tags | Health check test |
 |---|---|---|
-| gRPC TC001–TC015 | `grpc` | TC001: Verify GRPC Server Connection |
-| Elasticsearch TC001–TC010 | `es` | TC001: Verify Elasticsearch Connection |
-| Kafka TC001–TC003 (connection, topic, produce) | `kafka` | TC001: Verify Kafka Connection |
-| Kafka TC004–TC015 (verified in Elasticsearch) | `kafka` `es` | |
+| gRPC TC001–TC020 | `grpc` | TC001: Verify GRPC Server Connection |
+| Elasticsearch TC001–TC016 | `es` | TC001: Verify Elasticsearch Connection |
+| Kafka TC001, TC002 and TC016–TC021 (connection, topic, TLS and permissions) | `kafka` | TC001: Verify Kafka Connection |
+| Kafka TC004–TC014 and TC022–TC025 (verified in Elasticsearch) | `kafka` `es` | |
 | End to end E2E001–E2E003 | `grpc` `kafka` `es` | (none: depends on the three above) |
 
-A test is skipped when any of its services is unhealthy. So with Elasticsearch down, Kafka TC001–TC003 still
+A test is skipped when any of its services is unhealthy. So with Elasticsearch down, the Kafka-only tests still
 run: the Kafka suite setup connects to Elasticsearch only when `es` is not skipped, and `run.ps1` starts Kafka
 alone (not Elasticsearch and the Java consumer). Tag new tests the same way.
 
@@ -207,7 +208,7 @@ alone (not Elasticsearch and the Java consumer). Tag new tests the same way.
   `healthcheck.json` (Copy Artifact). For every unhealthy service they pass `--skip <service>` to Robot, which
   marks the tests tagged with it **SKIP** without running them; `run.ps1` starts only what the remaining tests
   need (nothing, for a fully skipped suite). The stage and the build turn **yellow (UNSTABLE)** with e.g.
-  "15 kafka tests skipped: es failed the health check (lab-healthcheck, 4 min ago)".
+  "13 kafka tests skipped: es failed the health check (lab-healthcheck, 4 min ago)".
 - **No result, or one older than `HEALTHCHECK_MAX_AGE_MINUTES`** (default 70, to suit the hourly schedule; set it as a job parameter or a
   global variable to change it): nothing is skipped, every test runs.
 - **Xray**: skipped tests are left out of the import; a suite whose tests were all skipped publishes nothing,

@@ -2,9 +2,14 @@
 Kafka Library for Robot Framework
 Provides keywords for Kafka producer and consumer operations
 
-Kafka is secured (security/clients.py): TLS with the robot-tests client certificate, permissions per
-certificate, and every message this library produces is signed (HMAC-SHA256 headers), as the Java consumer
-requires. Messages with a missing or wrong signature go to the dead-letter topic instead of Elasticsearch.
+Messages are sent and read through the Java Kafka test client (java_kafka_client.py, which runs
+lab.client.KafkaTestClient from the consumer's jar), so the tests talk to Kafka through Java. It signs every
+message with the consumer's own HMAC code, or breaks the signature on purpose for the dead-letter tests.
+Topic administration (list, create, describe) and the negative security tests (refused connections, denied
+operations) use the Python Kafka client: they need deliberately misconfigured clients.
+
+Kafka is secured (security/clients.py): TLS with the robot-tests client certificate and permissions per
+certificate. Messages with a missing or wrong signature go to the dead-letter topic instead of Elasticsearch.
 """
 
 import os
@@ -20,6 +25,7 @@ from typing import List, Dict, Any
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 from security.clients import CERT_DIR, kafka_options, sign_message  # noqa: E402
+from java_kafka_client import JavaKafkaClient  # noqa: E402
 
 DEAD_LETTER_TOPIC = 'pipeline-dead-letter'
 
@@ -38,13 +44,21 @@ DENIED_OPERATIONS = {
 }
 
 
-def _bytes(value):
-    """A message value as sent: dicts and lists as JSON, text as UTF-8."""
+def _text(value):
+    """A message value as sent: dicts and lists as JSON, bytes as UTF-8 text."""
     if isinstance(value, (bytes, bytearray)):
-        return bytes(value)
+        return bytes(value).decode('utf-8')
     if isinstance(value, str):
-        return value.encode('utf-8')
-    return json.dumps(value).encode('utf-8')
+        return value
+    return json.dumps(value)
+
+
+def _json_or_text(value):
+    """A message value as read: the JSON it holds, or the text when it is not JSON."""
+    try:
+        return json.loads(value) if value is not None else None
+    except ValueError:
+        return value
 
 
 class KafkaLibrary:
@@ -54,8 +68,7 @@ class KafkaLibrary:
     
     def __init__(self):
         """Initialize the library"""
-        self.producer = None
-        self.consumer = None
+        self.java = None
         self.admin_client = None
         self.bootstrap_servers = None
         
@@ -84,14 +97,8 @@ class KafkaLibrary:
                 **kafka_options()
             )
 
-            # Create producer: no serializers, the library turns key and value into bytes itself, because the
-            # signature covers exactly the bytes sent
-            self.producer = KafkaProducer(
-                bootstrap_servers=bootstrap_servers,
-                acks='all',
-                retries=3,
-                **kafka_options()
-            )
+            # Messages go through the Java test client (it starts a short-lived JVM per call)
+            self.java = JavaKafkaClient(bootstrap_servers)
 
             self.log_both(f"Successfully connected to Kafka at {bootstrap_servers}")
             
@@ -106,14 +113,8 @@ class KafkaLibrary:
         Example:
             | Disconnect From Kafka |
         """
-        if self.producer:
-            self.producer.close()
-            self.log_both("Kafka producer closed")
-            
-        if self.consumer:
-            self.consumer.close()
-            self.log_both("Kafka consumer closed")
-            
+        self.java = None
+
         if self.admin_client:
             self.admin_client.close()
             self.log_both("Kafka admin client closed")
@@ -211,23 +212,17 @@ class KafkaLibrary:
             | ${message}= | Create Dictionary | name=John | age=30 |
             | Produce Message | employee-events | ${message} |
         """
-        if not self.producer:
-            raise Exception("Not connected to Kafka. Call 'Connect To Kafka' first.")
-        
+        self._require_connection()
+
         try:
-            future = self._send_signed(topic, message, key)
-            record_metadata = future.get(timeout=10)
+            sent = self.java.produce([{'topic': topic, 'key': key, 'value': _text(message)}])[0]
 
             self.log_both(
-                f"Produced message to topic '{topic}' "
-                f"[partition: {record_metadata.partition}, offset: {record_metadata.offset}]"
+                f"Produced message to topic '{topic}' via the Java client "
+                f"[partition: {sent['partition']}, offset: {sent['offset']}]"
             )
-            
-            return {
-                'topic': record_metadata.topic,
-                'partition': record_metadata.partition,
-                'offset': record_metadata.offset
-            }
+
+            return sent
             
         except Exception as e:
             self.log_both(f"ERROR: Failed to produce message: {str(e)}")
@@ -248,112 +243,64 @@ class KafkaLibrary:
             | ${messages}= | Create List | ${msg1} | ${msg2} | ${msg3} |
             | ${count}= | Produce Multiple Messages | employee-events | ${messages} |
         """
-        if not self.producer:
-            raise Exception("Not connected to Kafka. Call 'Connect To Kafka' first.")
-        
-        try:
-            count = 0
-            for message in messages:
-                self._send_signed(topic, message)
-                count += 1
+        self._require_connection()
 
-            self.producer.flush()
-            self.log_both(f"Produced {count} messages to topic '{topic}'")
-            
+        try:
+            # One call to the Java client for all of them
+            sent = self.java.produce([{'topic': topic, 'value': _text(message)} for message in messages])
+            count = len(sent)
+            self.log_both(f"Produced {count} messages to topic '{topic}' via the Java client")
+
             return count
             
         except Exception as e:
             self.log_both(f"ERROR: Failed to produce messages: {str(e)}")
             raise
     
-    def consume_messages(self, topic, timeout_ms=5000, max_messages=10):
+    def consume_messages(self, topic, timeout_ms=5000, max_messages=10, test_id=None):
         """
-        Consume messages from Kafka topic
-        
+        Consume messages from Kafka topic (through the Java client), from the beginning of the topic
+
         Args:
             topic: Topic name
             timeout_ms: Timeout in milliseconds (default: 5000)
             max_messages: Maximum number of messages to consume (default: 10)
-            
+            test_id: Only this test's messages (their test_id field); default: any message
+
         Returns:
-            List of consumed messages
-            
+            List of consumed messages: topic, partition, offset, key, value (the JSON it holds), headers
+
         Example:
             | ${messages}= | Consume Messages | employee-events | 10000 | 5 |
         """
-        if not self.bootstrap_servers:
-            raise Exception("Not connected to Kafka. Call 'Connect To Kafka' first.")
-        
-        try:
-            consumer = KafkaConsumer(
-                topic,
-                bootstrap_servers=self.bootstrap_servers,
-                auto_offset_reset='earliest',
-                enable_auto_commit=True,
-                group_id='robot-test-consumer',
-                value_deserializer=lambda m: json.loads(m.decode('utf-8')),
-                consumer_timeout_ms=timeout_ms,
-                **kafka_options()
-            )
+        self._require_connection()
 
-            messages = []
-            for message in consumer:
-                messages.append({
-                    'topic': message.topic,
-                    'partition': message.partition,
-                    'offset': message.offset,
-                    'key': message.key.decode('utf-8') if message.key else None,
-                    'value': message.value,
-                    'timestamp': message.timestamp
-                })
-                
-                if len(messages) >= max_messages:
-                    break
-            
-            consumer.close()
-            self.log_both(f"Consumed {len(messages)} messages from topic '{topic}'")
-            
+        try:
+            records = self.java.read(topic, test_id=test_id, count=max_messages, timeout_ms=timeout_ms)
+            messages = [dict(record, value=_json_or_text(record['value'])) for record in records]
+            self.log_both(f"Consumed {len(messages)} messages from topic '{topic}' via the Java client")
+
             return messages
             
         except Exception as e:
             self.log_both(f"ERROR: Failed to consume messages: {str(e)}")
             raise
     
-    def _send_signed(self, topic, message, key=None, problem=None):
-        """Sends the message with its signature headers. problem (for the HMAC tests): tampered, unsigned,
-        wrong secret or expired."""
-        value = _bytes(message)
-        key_bytes = key.encode('utf-8') if key else None
-        if problem is None:
-            headers = sign_message(topic, key_bytes, value)
-        elif problem == 'tampered':
-            # Signed, then changed on the way: the signature no longer matches the value
-            headers = sign_message(topic, key_bytes, value)
-            value = value.replace(b'}', b', "tampered": true}', 1) if value.endswith(b'}') else value + b'!'
-        elif problem == 'unsigned':
-            headers = []
-        elif problem == 'wrong secret':
-            headers = sign_message(topic, key_bytes, value, secret='not-the-lab-secret')
-        elif problem == 'expired':
-            # A real signature, but made 10 minutes ago: a replayed message
-            headers = sign_message(topic, key_bytes, value, signed_at=time.time() - 600)
-        else:
-            raise ValueError(f"Unknown problem '{problem}': use tampered, unsigned, wrong secret or expired")
-        return self.producer.send(topic, value=value, key=key_bytes, headers=headers)
-
     def produce_message_with_signature_problem(self, topic, message, problem):
         """
-        Produces a message whose signature the Java consumer must reject: tampered | unsigned | wrong secret |
-        expired. The consumer sends it to the dead-letter topic instead of Elasticsearch.
+        Produces a message whose signature the Java consumer must reject (through the Java client):
+        tampered (signed, then changed) | unsigned | wrong secret (signed with another secret) | expired (signed
+        10 minutes ago, a replay). The consumer sends it to the dead-letter topic instead of Elasticsearch.
 
         Example:
             | Produce Message With Signature Problem | employee-events | ${message} | tampered |
         """
-        if not self.producer:
-            raise Exception("Not connected to Kafka. Call 'Connect To Kafka' first.")
-        metadata = self._send_signed(topic, message, problem=problem).get(timeout=10)
-        self.log_both(f"Produced a message with a signature problem ({problem}) to '{topic}' "
-                      f"[partition: {metadata.partition}, offset: {metadata.offset}]")
+        self._require_connection()
+        if problem not in ('tampered', 'unsigned', 'wrong secret', 'expired'):
+            raise ValueError(f"Unknown problem '{problem}': use tampered, unsigned, wrong secret or expired")
+        sent = self.java.produce([{'topic': topic, 'value': _text(message), 'problem': problem}])[0]
+        self.log_both(f"Produced a message with a signature problem ({problem}) to '{topic}' via the Java client "
+                      f"[partition: {sent['partition']}, offset: {sent['offset']}]")
 
     def wait_for_dead_letter_message(self, test_id, timeout=60):
         """
@@ -364,30 +311,22 @@ class KafkaLibrary:
             | ${dead}= | Wait For Dead Letter Message | ${TEST_ID} |
             | Should Be Equal | ${dead}[reason] | bad-signature |
         """
-        consumer = KafkaConsumer(bootstrap_servers=self.bootstrap_servers, enable_auto_commit=False,
-                                 group_id=None, consumer_timeout_ms=2000, **kafka_options())
-        try:
-            partitions = [TopicPartition(DEAD_LETTER_TOPIC, p)
-                          for p in (consumer.partitions_for_topic(DEAD_LETTER_TOPIC) or [0])]
-            consumer.assign(partitions)
-            consumer.seek_to_beginning(*partitions)
-            deadline = time.time() + float(timeout)
-            while time.time() < deadline:
-                for record in consumer:
-                    try:
-                        value = json.loads(record.value.decode('utf-8'))
-                    except ValueError:
-                        continue
-                    if isinstance(value, dict) and value.get('test_id') == test_id:
-                        headers = {k: v.decode('utf-8') for k, v in (record.headers or [])}
-                        found = {'value': value, 'reason': headers.get('x-dlq-reason'),
-                                 'original_topic': headers.get('x-original-topic')}
-                        self.log_both(f"Dead-letter message for {test_id}: reason {found['reason']}, "
-                                      f"from {found['original_topic']}")
-                        return found
+        self._require_connection()
+        # One call to the Java client: it reads the dead-letter topic until the message is there or time is up
+        records = self.java.read(DEAD_LETTER_TOPIC, test_id=test_id, count=1, timeout_ms=float(timeout) * 1000)
+        if not records:
             raise AssertionError(f"No message with test_id {test_id} in {DEAD_LETTER_TOPIC} after {timeout} s")
-        finally:
-            consumer.close()
+        record = records[0]
+        headers = record['headers']
+        found = {'value': _json_or_text(record['value']), 'reason': headers.get('x-dlq-reason'),
+                 'original_topic': headers.get('x-original-topic')}
+        self.log_both(f"Dead-letter message for {test_id}: reason {found['reason']}, "
+                      f"from {found['original_topic']} (read via the Java client)")
+        return found
+
+    def _require_connection(self):
+        if not self.java:
+            raise Exception("Not connected to Kafka. Call 'Connect To Kafka' first.")
 
     def kafka_connection_should_be_refused(self, connection, bootstrap_servers='localhost:9092'):
         """
@@ -558,17 +497,12 @@ class KafkaLibrary:
         Example:
             | Wait For Messages | employee-events | 5 | 30 |
         """
-        start_time = time.time()
-        
-        while time.time() - start_time < timeout:
-            messages = self.consume_messages(topic, timeout_ms=2000, max_messages=expected_count)
-            
-            if len(messages) >= expected_count:
-                self.log_both(f"Found {len(messages)} messages in topic '{topic}'")
-                return messages
-            
-            time.sleep(1)
-        
+        # One read through the Java client, which keeps reading until it has them or the time is up
+        messages = self.consume_messages(topic, timeout_ms=float(timeout) * 1000, max_messages=expected_count)
+        if len(messages) >= int(expected_count):
+            self.log_both(f"Found {len(messages)} messages in topic '{topic}'")
+            return messages
+
         raise AssertionError(
             f"Timeout waiting for {expected_count} messages in topic '{topic}'"
         )

@@ -86,6 +86,14 @@ public final class MessageVerifier {
                 ? null : Problem.BAD_SIGNATURE;
     }
 
+    /**
+     * The signature (hex) a producer puts in x-signature: used by the test client (lab.client) to sign the
+     * messages it injects with exactly the code that checks them.
+     */
+    public String signature(String topic, String signedAt, byte[] messageKey, byte[] value) {
+        return HexFormat.of().formatHex(sign(topic, signedAt, messageKey, value));
+    }
+
     byte[] sign(String topic, String signedAt, byte[] messageKey, byte[] value) {
         byte[] k = messageKey == null ? new byte[0] : messageKey;
         ByteArrayOutputStream content = new ByteArrayOutputStream();

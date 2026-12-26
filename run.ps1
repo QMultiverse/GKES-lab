@@ -151,6 +151,26 @@ function Start-Stack([string] $Group) {
     if ($LASTEXITCODE -ne 0) { throw "Docker group '$Group' did not become healthy: try .\run.ps1 logs" }
 }
 
+# The Java Kafka client the Kafka suite's keywords send and read messages with (lab.client.KafkaTestClient, in
+# the consumer's jar): built when it is missing or older than the Java sources. Unit tests are skipped here: they
+# run with "mvn test" and in Jenkins' "Build: consumer" stage (which also packages the jar).
+function Update-KafkaClient {
+    $project = Join-Path $Root "kafka-pipeline\consumer-java"
+    $jar = Join-Path $project "target\kafka-es-consumer.jar"
+    if (Test-Path $jar) {
+        $built = (Get-Item $jar).LastWriteTimeUtc
+        $newer = @(Get-ChildItem (Join-Path $project "src\main"), (Join-Path $project "pom.xml") -Recurse -File |
+            Where-Object { $_.LastWriteTimeUtc -gt $built })
+        if ($newer.Count -eq 0) { return }
+    }
+    if (-not (Get-Command mvn -ErrorAction SilentlyContinue)) {
+        throw "The Kafka tests send messages through a Java client built with Maven: install Java 17+ and Maven (mvn)"
+    }
+    Write-Step "Building the Java Kafka client (mvn package; unit tests run with mvn test)"
+    & mvn -B -q -f (Join-Path $project "pom.xml") package -DskipTests | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Building the Java Kafka client failed" }
+}
+
 function Start-KafkaOnly {
     Write-Step "Starting Kafka only (Elasticsearch is skipped)"
     Update-Certs
@@ -247,7 +267,7 @@ function Stop-GrpcServer($Proc) {
 # The suites: Robot suite name (also the start of every test's long name in Xray), test folder, and the services
 # EVERY test of the suite is tagged with (each test's [Tags] name the services it uses). "--skip <service>" (from
 # a failed health check) on one of these skips the whole suite, so run.ps1 starts nothing for it. The Kafka suite
-# also has Kafka-only tests (TC001-TC003): with "--skip es" they still run, against Kafka alone.
+# also has Kafka-only tests (TC001, TC002, TC016-TC021): with "--skip es" they still run, against Kafka alone.
 $Suites = [ordered]@{
     grpc  = @{ Name = "gRPC service";   Tests = "grpc-service\tests";        Services = @("grpc") }
     es    = @{ Name = "Elasticsearch";  Tests = "elasticsearch-tests\tests"; Services = @("es") }
@@ -305,6 +325,8 @@ function Invoke-Suite([string] $Suite) {
         Write-Step "Skipping the $($s.Name) tests: $($skipped -join ', ') skipped, so no services are started"
         return Invoke-Robot $s.Name $Suite $s.Tests
     }
+    # The Kafka keywords need the Java client (the health check only lists topics, through Python)
+    if ($Suite -eq "kafka" -and $Command -ne "health") { Update-KafkaClient }
     if ($NoStart) {
         # Started once by "services" for all suites: just check the gRPC server is there for the suites using it
         if ("grpc" -in $s.Services -and -not (Test-Port $GrpcPort)) {

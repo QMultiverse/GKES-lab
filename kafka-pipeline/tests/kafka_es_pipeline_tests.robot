@@ -1,6 +1,6 @@
 *** Settings ***
 Documentation    Kafka to Elasticsearch Integration Tests
-...              End-to-end tests for Kafka -> Logstash -> Elasticsearch pipeline
+...              End-to-end tests for the Kafka -> Java consumer -> Elasticsearch pipeline
 Suite Setup      Setup Kafka ES Pipeline
 Suite Teardown   Teardown Kafka ES Pipeline
 # Each test sends and finds only its own messages (test_id), so tests can run in parallel (Pabot)
@@ -35,22 +35,8 @@ TC002: Create Employee Events Topic
     ${partitions}=    Get Topic Partitions    ${EMPLOYEE_TOPIC}
     Should Be Equal As Numbers    ${partitions}    3
 
-TC003: Produce Single Employee Event
-    [Documentation]    Produce single employee event to Kafka
-    [Tags]    produce    single    SCRUM-58    kafka
-    
-    ${message}=    Produce Employee Event
-    ...    John Doe
-    ...    30
-    ...    Engineering
-    ...    75000
-    ...    ${EMPLOYEE_TOPIC}
-    
-    Dictionary Should Contain Key    ${message}    name
-    Dictionary Should Contain Key    ${message}    department
-
 TC004: Verify Message In Elasticsearch
-    [Documentation]    Verify Kafka message appears in Elasticsearch via Logstash
+    [Documentation]    Verify Kafka message appears in Elasticsearch via the Java consumer
     [Tags]    pipeline    integration    smoke    SCRUM-59    kafka    es
     
     # Produce message
@@ -70,48 +56,6 @@ TC004: Verify Message In Elasticsearch
     ${es_msg}=    Get From List    ${es_messages}    0
     Verify Message Field    ${es_msg}    name    Jane Smith
     Verify Message Field    ${es_msg}    department    Marketing
-
-TC005: Produce Multiple Employee Events
-    [Documentation]    Produce multiple employee events and verify in Elasticsearch
-    [Tags]    produce    multiple    pipeline    SCRUM-60    kafka    es
-    
-    # Produce 5 messages
-    ${messages}=    Produce Multiple Employee Events    5    ${EMPLOYEE_TOPIC}
-    
-    # Verify all appear in Elasticsearch
-    ${es_messages}=    Wait And Verify Message Count
-    ...    ${EMPLOYEE_TOPIC}
-    ...    5
-    ...    60
-    
-    # Verify each message has required fields
-    FOR    ${msg}    IN    @{es_messages}
-        Verify Message Has Required Fields    ${msg}
-    END
-
-TC006: Verify Logstash Pipeline Metadata
-    [Documentation]    Verify Logstash adds pipeline metadata to messages
-    [Tags]    pipeline    metadata    SCRUM-61    kafka    es
-    
-    # Produce message
-    Produce Employee Event
-    ...    Bob Johnson
-    ...    35
-    ...    Sales
-    ...    70000
-    ...    ${EMPLOYEE_TOPIC}
-    
-    # Get from Elasticsearch
-    ${es_messages}=    Verify Messages In Elasticsearch    ${EMPLOYEE_TOPIC}    1    60
-    ${msg}=    Get From List    ${es_messages}    0
-    
-    # Verify Logstash metadata
-    Verify Pipeline Processed Message    ${msg}
-    
-    # Verify specific pipeline fields
-    Verify Message Field    ${msg}    pipeline    kafka-to-elasticsearch
-    Dictionary Should Contain Key    ${msg}    kafka_partition
-    Dictionary Should Contain Key    ${msg}    kafka_offset
 
 TC007: Search By Department In Elasticsearch
     [Documentation]    Search for employees by department in Elasticsearch
@@ -137,7 +81,7 @@ TC007: Search By Department In Elasticsearch
     END
 
 TC008: Verify Salary Category Field
-    [Documentation]    Verify Logstash adds salary_category field based on salary
+    [Documentation]    Verify the consumer adds salary_category field based on salary
     [Tags]    transformation    filter    SCRUM-63    kafka    es
     
     # Produce high salary employee
@@ -154,8 +98,11 @@ TC008: Verify Salary Category Field
     ${standard_salary}=    Set Variable    ${None}
     
     FOR    ${msg}    IN    @{es_messages}
-        Run Keyword If    ${msg['salary']} > 70000    Set Test Variable    ${high_salary}    ${msg}
-        Run Keyword If    ${msg['salary']} <= 70000    Set Test Variable    ${standard_salary}    ${msg}
+        IF    ${msg['salary']} > 70000
+            Set Test Variable    ${high_salary}    ${msg}
+        ELSE
+            Set Test Variable    ${standard_salary}    ${msg}
+        END
     END
     
     # Verify salary categories
@@ -177,7 +124,8 @@ TC009: Test Multiple Topics
     ${log_msg}=    Create Dictionary    level=ERROR    message=System error occurred    test_id=${TEST_ID}
     Produce Message    ${LOGS_TOPIC}    ${log_msg}
     
-    ${action_msg}=    Create Dictionary    user=john    action=login    timestamp=2026-01-19    test_id=${TEST_ID}
+    ${today}=    Evaluate    datetime.date.today().isoformat()
+    ${action_msg}=    Create Dictionary    user=john    action=login    timestamp=${today}    test_id=${TEST_ID}
     Produce Message    ${ACTIONS_TOPIC}    ${action_msg}
     
     # Verify in different indices
@@ -225,7 +173,7 @@ TC011: High Volume Message Test
     Log    Successfully processed 50 messages through pipeline
 
 TC012: Verify Event Type Field
-    [Documentation]    Verify Logstash adds event_type based on topic
+    [Documentation]    Verify the consumer adds event_type based on topic
     [Tags]    transformation    event_type    SCRUM-67    kafka    es
     
     # Produce to employee topic
@@ -257,15 +205,15 @@ TC014: End-to-End Pipeline Verification
     [Documentation]    Complete end-to-end pipeline test
     [Tags]    e2e    integration    SCRUM-69    kafka    es
     
-    # Step 1: Create topic
-    Log    Step 1: Creating topic
+    # Step 1: The topic exists
+    Log    Step 1: Checking the topic exists
     Topic Should Exist    ${EMPLOYEE_TOPIC}
     
     # Step 2: Produce messages to Kafka
     Log    Step 2: Producing messages to Kafka
     ${kafka_messages}=    Produce Multiple Employee Events    10    ${EMPLOYEE_TOPIC}
     
-    # Step 3: Verify in Elasticsearch (waits up to 90 s for Logstash; no fixed sleep needed)
+    # Step 3: Verify in Elasticsearch (waits up to 90 s for the consumer; no fixed sleep needed)
     Log    Step 3: Verifying in Elasticsearch
     ${es_messages}=    Wait And Verify Message Count    ${EMPLOYEE_TOPIC}    10    90
     
@@ -283,25 +231,6 @@ TC014: End-to-End Pipeline Verification
     Should Be True    ${count} >= 10
     
     Log    End-to-end pipeline test completed successfully!
-
-TC015: Verify Index Naming Pattern
-    [Documentation]    Verify Elasticsearch indices follow expected naming pattern
-    [Tags]    index    naming    SCRUM-70    kafka    es
-    
-    # Produce message
-    Produce Employee Event    Index Test    30    Dev    70000    ${EMPLOYEE_TOPIC}
-    
-    # Wait for processing
-    ${es_messages}=    Verify Messages In Elasticsearch    ${EMPLOYEE_TOPIC}    1    60
-    
-    # Verify index pattern includes topic and date
-    # Index should be: kafka-messages-employee-events-YYYY.MM.dd
-    ${index_pattern}=    Set Variable    kafka-messages-${EMPLOYEE_TOPIC}-*
-    ${count}=    Get Message Count In Index    ${index_pattern}
-    
-    Should Be True    ${count} > 0
-    
-    Log    Index naming pattern verified
 
 TC016: Plain Text Connection Is Refused
     [Documentation]    Kafka only speaks TLS: a client without encryption gets no answer

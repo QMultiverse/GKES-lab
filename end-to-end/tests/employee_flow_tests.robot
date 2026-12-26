@@ -1,6 +1,6 @@
 *** Settings ***
 Documentation    End-to-end flow across all three projects:
-...              gRPC employee service -> Kafka (topic grpc-employee-events) -> Logstash -> Elasticsearch.
+...              gRPC employee service -> Kafka (topic grpc-employee-events) -> Java consumer -> Elasticsearch.
 ...              Needs the kafka stack (run.ps1 up kafka) and the gRPC server started with
 ...              KAFKA_BOOTSTRAP_SERVERS=localhost:9092; run.ps1 test e2e does both.
 Library          Collections
@@ -20,7 +20,7 @@ ${TIMEOUT}         90
 
 *** Test Cases ***
 E2E001: Created Employee Reaches Elasticsearch
-    [Documentation]    An employee created through gRPC is published to Kafka and indexed by Logstash,
+    [Documentation]    An employee created through gRPC is published to Kafka and indexed by the Java consumer,
     ...                which adds the salary category.
     [Tags]    SCRUM-77    smoke    grpc    kafka    es
     ${employee}=    Create Employee    ${NAME}    ${EMAIL}    Engineering    31    82000

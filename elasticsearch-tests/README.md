@@ -8,7 +8,7 @@ elasticsearch-tests/
 ├── libraries/ElasticsearchLibrary.py   connect, ingest (CSV, DataFrame), retrieve, query, DataFrame checks
 ├── keywords/es.robot                   reusable keywords
 ├── resources/sample_employees.csv      10 sample employees
-└── tests/elasticsearch_tests.robot     16 test cases (6 of them security tests)
+└── tests/elasticsearch_tests.robot     14 test cases (6 of them security tests)
 ```
 
 Elasticsearch is secured with **HTTPS and a username and password**: see [Security](#security).
@@ -82,15 +82,13 @@ TC011-TC016 show what is refused (keyword `Elasticsearch Request Should Be Refus
 | Test | Tags | What it checks |
 |---|---|---|
 | TC001 | smoke, connection | Elasticsearch is reachable |
-| TC002 | ingestion, dataframe | a DataFrame is indexed in full |
-| TC003 | ingestion, csv | a CSV file is indexed in full |
 | TC004 | retrieval, validation | records come back with the expected columns |
 | TC005 | query, search | records can be queried by department |
 | TC006 | validation, integrity | the values read back match what was indexed |
 | TC007 | dataframe, columns | column values in the retrieved DataFrame |
 | TC008 | utility, validation | index existence checks |
-| TC009 | e2e, comprehensive | ingest, retrieve, query and check in one flow |
-| TC010 | performance, stress | several ingestions in a row |
+| TC009 | e2e, comprehensive | a CSV file is indexed in full, then retrieved, queried and checked |
+| TC010 | repeated | a DataFrame is indexed three times in a row, every count checked |
 | TC011-TC016 | security, tls / authentication / authorization | plain HTTP, missing or wrong credentials, untrusted certificates and forbidden writes are refused |
 
 ## Keywords

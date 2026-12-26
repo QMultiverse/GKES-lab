@@ -132,7 +132,7 @@ Verify Employee In Elasticsearch
     RETURN    ${messages}[0]
 
 Verify Pipeline Processed Message
-    [Documentation]    Verify message was processed through Logstash pipeline
+    [Documentation]    Verify the Java consumer processed the message (added its pipeline fields)
     [Arguments]    ${message}
     
     # Check required pipeline fields

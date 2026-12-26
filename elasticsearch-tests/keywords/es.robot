@@ -72,7 +72,7 @@ Cleanup Test Index
     [Arguments]    ${index_name}
     
     ${exists}=    Index Exists    ${index_name}
-    Run Keyword If    ${exists}    Delete Index    ${index_name}
+    IF    ${exists}    Delete Index    ${index_name}
     Log    Cleaned up index: ${index_name}
 
 Verify DataFrame Structure

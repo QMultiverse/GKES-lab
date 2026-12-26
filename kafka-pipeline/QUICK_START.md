@@ -21,7 +21,7 @@ This creates `.venv` and installs the requirements. (If PowerShell scripts are b
 ```
 
 This starts Kafka, the Java consumer and Elasticsearch from the root `docker-compose.yml`, waits until they are
-healthy, and runs the 15 tests. The first time, Docker downloads the images, which takes a few minutes.
+healthy, and runs the 21 tests. The first time, Docker downloads the images, which takes a few minutes.
 
 Only the smoke tests:
 
@@ -32,9 +32,11 @@ Only the smoke tests:
 ## 3. Look at the results
 
 - Robot report: `results\kafka\report.html`
-- The indexed messages:
+- The indexed messages (Elasticsearch speaks HTTPS only and needs a user; this reads the robot-tests
+  password from the secrets file without showing it):
   ```powershell
-  curl.exe "http://localhost:9200/kafka-messages-employee-events-*/_search?pretty&size=5"
+  curl.exe --ssl-no-revoke --cacert certs\ca.crt -u "robot-tests:$((Get-Content $env:USERPROFILE\.lab\secrets.json | ConvertFrom-Json).es_tests_password)" `
+      "https://localhost:9200/kafka-messages-employee-events-*/_search?pretty&size=5"
   ```
 - For Kibana (http://localhost:5601) and Kafka UI (http://localhost:8081), start everything with
   `.\run.ps1 up all`.

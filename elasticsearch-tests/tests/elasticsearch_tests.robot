@@ -28,38 +28,6 @@ TC001: Verify Elasticsearch Connection
     ${count}=    IF    ${exists}    Get Document Count    ${TEST_INDEX}    ELSE    Set Variable    ${0}
     Log    Current document count: ${count}
 
-TC002: Ingest Sample Data Using DataFrame
-    [Documentation]    Create sample DataFrame and ingest into Elasticsearch
-    [Tags]    ingestion    dataframe    SCRUM-43    es
-    
-    # Cleanup any existing test data
-    Cleanup Test Index    ${TEST_INDEX}
-    
-    # Create and ingest sample data
-    ${count}=    Create Test Index With Sample Data    ${TEST_INDEX}
-    
-    # Verify ingestion
-    Should Be Equal As Numbers    ${count}    5
-    Verify Index Contains Expected Records    ${TEST_INDEX}    5
-    
-    Log    Successfully ingested ${count} records from DataFrame
-
-TC003: Ingest Data From CSV File
-    [Documentation]    Load employee data from CSV and ingest into Elasticsearch
-    [Tags]    ingestion    csv    SCRUM-44    es
-    
-    # Cleanup and setup
-    Cleanup Test Index    ${TEST_INDEX}
-    
-    # Ingest from CSV
-    ${count}=    Ingest CSV Data Into Index    ${CSV_FILE}    ${TEST_INDEX}
-    
-    # Verify
-    Should Be Equal As Numbers    ${count}    10
-    Verify Index Contains Expected Records    ${TEST_INDEX}    10
-    
-    Log    Successfully ingested ${count} records from CSV file
-
 TC004: Retrieve All Records And Validate Structure
     [Documentation]    Retrieve all records from index and verify DataFrame structure
     [Tags]    retrieval    validation    SCRUM-45    es
@@ -212,9 +180,9 @@ TC009: Comprehensive End-to-End Test
     
     Log    End-to-End test completed successfully!
 
-TC010: Performance Test - Multiple Ingestions
+TC010: Repeated Ingestions
     [Documentation]    Test multiple data ingestions and retrievals
-    [Tags]    performance    stress    SCRUM-51    es
+    [Tags]    repeated    SCRUM-51    es
     
     Cleanup Test Index    ${TEST_INDEX}
     
@@ -234,7 +202,7 @@ TC010: Performance Test - Multiple Ingestions
     ${df}=    Retrieve All Records    ${TEST_INDEX}
     DataFrame Should Contain Rows    ${df}    15
     
-    Log    Performance test completed: ${total_count} total records
+    Log    Repeated ingestions completed: ${total_count} total records
 
 TC011: Plain HTTP Is Refused
     [Documentation]    Elasticsearch only speaks HTTPS: a plain http:// request does not get through

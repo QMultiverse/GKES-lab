@@ -12,11 +12,13 @@ the Robot libraries and keywords, and the tests.
 
 ```
 kafka-pipeline/
-├── consumer-java/                               Java consumer: Kafka -> Elasticsearch (Maven project, Dockerfile)
-├── libraries/KafkaLibrary.py                    produce, consume, topics
+├── consumer-java/                               Java consumer: Kafka -> Elasticsearch (Maven project, Dockerfile),
+│                                                and the Java Kafka client the tests send and read messages with
+├── libraries/KafkaLibrary.py                    produce, consume, topics (messages through the Java client)
+├── libraries/java_kafka_client.py               runs the Java Kafka client for KafkaLibrary.py
 ├── libraries/ElasticsearchVerificationLibrary.py  find and check the indexed messages
 ├── keywords/kafka_es.robot                      reusable keywords
-└── tests/kafka_es_pipeline_tests.robot          15 test cases
+└── tests/kafka_es_pipeline_tests.robot          21 test cases (10 of them security tests)
 ```
 
 ## Running
@@ -134,6 +136,33 @@ On the way it:
 Unit tests: `mvn -f kafka-pipeline\consumer-java\pom.xml test` (JUnit 5; Jenkins runs them in the
 *Build: consumer* stage). `.\run.ps1 test kafka` rebuilds the Docker image when the code changed.
 
+### The Java Kafka client (how the tests talk to Kafka)
+
+The Robot keywords send and read messages through Java, as the platform's own services do:
+
+```
+Robot test -> KafkaLibrary.py keyword -> java_kafka_client.py -> java lab.client.KafkaTestClient -> Kafka (TLS)
+```
+
+The client lives in the same Maven project and jar as the consumer (package `lab.client`), so it signs messages
+with the consumer's own `MessageVerifier` code: the tests sign exactly as the consumer checks.
+
+| Class | Role |
+|---|---|
+| `KafkaTestClient` | `produce` and `read` commands; the request is JSON on standard input, the answer JSON on standard output |
+| `TestMessages` | builds each record: correctly signed, or with a deliberate problem (`tampered`, `unsigned`, `wrong secret`, `expired`) for the dead-letter tests (unit tested against the consumer's checks) |
+
+It connects with TLS as `robot-tests` (`certs/robot-tests.pem`), the same identity and permissions as before,
+and reads the signing secret from `KAFKA_HMAC_SECRET` (set from the lab secrets file), never from the command
+line. `read` goes through a topic from the beginning, without a consumer group, until it has found the test's
+messages (its `test_id`) or the time is up, so waiting for a dead-letter message is one call.
+
+Each keyword call starts a short-lived JVM (about a second); a batch of messages is sent in one call.
+`.\run.ps1 test kafka` builds the jar when it is missing or older than the Java sources (needs Java 17+ and
+Maven); Jenkins' *Build: consumer* stage packages it. Topic administration and the negative security tests
+(refused connections, denied operations) stay on the Python Kafka client, because they need deliberately
+misconfigured clients.
+
 To add a topic: add it to `KAFKA_TOPICS` of `kafka-consumer` in `docker-compose.yml` (and to `kafka-init` if it
 needs a set number of partitions), and any field rules to `EventTransformer`.
 
@@ -151,10 +180,7 @@ much faster: each process has to start Robot and connect first.
 |---|---|---|
 | TC001 | smoke, connection | Kafka is reachable |
 | TC002 | setup, topics | the employee topic exists |
-| TC003 | produce, single | one employee event is produced |
-| TC004 | pipeline, integration, smoke | that event reaches Elasticsearch |
-| TC005 | produce, multiple, pipeline | several events reach Elasticsearch |
-| TC006 | pipeline, metadata | the consumer adds its pipeline and Kafka metadata fields |
+| TC004 | pipeline, integration, smoke | an employee event reaches Elasticsearch |
 | TC007 | search, query | indexed messages can be searched by department |
 | TC008 | transformation, filter | `salary_category` is high or standard |
 | TC009 | topics, multiple | messages on different topics land in their own indices |
@@ -162,8 +188,7 @@ much faster: each process has to start Robot and connect first.
 | TC011 | performance, volume | 50 messages are all indexed |
 | TC012 | transformation, event_type | `event_type` is set per topic |
 | TC013 | timestamp, metadata | timestamp fields are present |
-| TC014 | e2e, integration | the complete flow for one message |
-| TC015 | index, naming | indices follow `kafka-messages-<topic>-<date>` |
+| TC014 | e2e, integration | 10 events reach Elasticsearch with every field and the consumer's pipeline and Kafka metadata |
 
 ## Looking at the data
 
