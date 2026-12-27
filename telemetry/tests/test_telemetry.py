@@ -201,7 +201,11 @@ class TelemetryTest(unittest.TestCase):
             "elapsed_s is negative": lambda d: d["waits"][0].update(elapsed_s=-1),
             "is not a key of the Jira project": lambda d: d["tests"][0].update(xray_key="OTHER-1"),
             "but the build's total passed is 2": lambda d: d["tests"].pop(0),
-            "schema_version is 2": lambda d: d.update(schema_version=2),
+            "schema_version is 3": lambda d: d.update(schema_version=3),
+            "host.free_memory_mb must be": lambda d: d["build"].update(host={
+                "sampled": "2026-12-26T10:00:00Z", "cpu_count": 8, "free_memory_mb": -1, "total_memory_mb": 16000,
+                "memory_load_pct": 50}),
+            "build: mutant has type int": lambda d: d["build"].update(mutant=3),
             "source must name": lambda d: d["source"].update(sha256="short"),
         }
         for expected, breaks in cases.items():
@@ -333,6 +337,53 @@ class TelemetryTest(unittest.TestCase):
         self.assertIn("lab-all #20 abcdef1: 2 passed, 1 failed, 1 skipped", printed)
         self.assertIn("Wait For Kafka Messages In Elasticsearch", printed)
         self.assertIn("1 timed out", printed)
+
+
+class SchemaTwoTest(unittest.TestCase):
+    """Stage 3: the fault and mutant switches, the PC's state, and older (version 1) documents."""
+
+    def doc(self, **kwargs):
+        return build.from_output_xml(OUTPUT_XML.encode("utf-8"), "all/output.xml", INFO, "SCRUM-130", 4, **kwargs)
+
+    def test_a_version_1_document_is_still_read(self):
+        doc = self.doc()
+        for name in ("fault_injection", "mutant", "host"):
+            doc["build"].pop(name)
+        doc["schema_version"] = 1
+        self.assertEqual(problems(doc), [])
+
+    def test_version_2_needs_its_fields(self):
+        doc = self.doc()
+        doc["build"].pop("host")
+        self.assertIn("build: host is missing", problems(doc))
+
+    def test_switches_and_host_are_recorded(self):
+        from telemetry import host
+        sample = host.sample()
+        doc = self.doc(fault_injection="consumer-slow:1000", mutant=None, host=sample)
+        self.assertEqual(problems(doc), [])
+        self.assertEqual(doc["build"]["fault_injection"], "consumer-slow:1000")
+        self.assertGreater(sample["total_memory_mb"] or 1, 0)
+
+    def test_a_switch_set_to_none_is_off(self):
+        for value, expected in (("", None), ("none", None), ("None", None), (" es-pause:30 ", "es-pause:30")):
+            with self.subTest(value), mock.patch.dict(os.environ, {"LAB_FAULT": value}):
+                self.assertEqual(build.switched_on("LAB_FAULT"), expected)
+
+    def test_the_merged_run_takes_the_earliest_suite_sample(self):
+        from telemetry import host
+        with tempfile.TemporaryDirectory() as folder:
+            results = Path(folder)
+            for suite, at, free in (("grpc", "2026-12-26T10:02:00Z", 5000), ("kafka", "2026-12-26T10:00:00Z", 400)):
+                (results / suite).mkdir()
+                (results / suite / host.FILE_NAME).write_text(json.dumps({
+                    "sampled": at, "cpu_count": 8, "free_memory_mb": free, "total_memory_mb": 16000,
+                    "memory_load_pct": 97}), encoding="utf-8")
+            (results / "es").mkdir()
+            (results / "es" / host.FILE_NAME).write_text("not json", encoding="utf-8")
+            self.assertEqual(host.pick(results, "all")["free_memory_mb"], 400)
+            self.assertEqual(host.pick(results, "grpc")["free_memory_mb"], 5000)
+            self.assertIsNone(host.pick(results, "e2e"))
 
 
 if __name__ == "__main__":

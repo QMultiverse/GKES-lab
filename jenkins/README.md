@@ -11,6 +11,9 @@ to Xray (Jira project `SCRUM`):
 | `lab-e2e` | `jenkins/Jenkinsfile.e2e` | e2e | End to end | yes |
 | `lab-all` | `jenkins/Jenkinsfile.all` | grpc, kafka, es, e2e | all four | yes |
 | `lab-healthcheck` | `jenkins/Jenkinsfile.healthcheck` | the `healthcheck` tests of grpc, es, kafka | none (not published) | yes |
+| `lab-mutation` | `jenkins/Jenkinsfile.mutation` | all four, once per mutant (stage 3) | none (not published) | yes |
+| `lab-chaos` | `jenkins/Jenkinsfile.chaos` | all four, with one fault switched on (stage 3) | none (not published) | yes |
+| `lab-ml-train` | `jenkins/Jenkinsfile.ml-train` | none: scores the ML models on the history in S3 (stage 3) | none | no |
 
 Every build: **Setup → Build: consumer (kafka and e2e jobs) → Health status → Test: \<suite\> → Robot report →
 Publish to Xray → Cleanup** (`jenkins/lab-pipeline.groovy`, shared by all the jobs). `lab-all` adds **Start
@@ -149,6 +152,24 @@ Prometheus, Pushgateway and Grafana run on this PC next to Jenkins, always on: `
 When the observability stack is down, a build logs "service_metrics is null" and "WARNING: telemetry not pushed"
 and carries on: its result never depends on observability.
 
+### 3e. ML insights (stage 3)
+After **Publish evidence**, the **ML insights** stage brings the job's dataset (below `ml/` in the evidence
+bucket) up to date with the builds uploaded since, scores this build, keeps the insights in S3, archives
+`results/<suite>/ml-insights.json` and adds a headline to the build description, e.g. "ML: collecting: 3 of 5
+comparable builds" or "ML: unusual: Kafka to indexed p95 22.3x its median …" ([ml/README.md](../ml/README.md)).
+It also archives `ml-insights.html` (the same, as a page; Jenkins' default security policy shows it without its
+styling), pushes the figures to Grafana's **ML Insights** dashboard (a warning if the observability stack is down)
+and, when the build published to Xray, adds an **ML insights** comment to its Test Execution (the `jira-api`
+credential; a warning if that fails). lab-chaos builds are judged against lab-all's (`ML_BASELINE_JOB`) and never
+go to Xray.
+It needs the evidence upload, and the `aws-evidence` key needs the `ml/` rights: update the stack once with the
+current `infra/evidence-bucket.yaml` ([infra/README.md](../infra/README.md#looking-after-it)). Until then the
+stage logs "WARNING: no ML insights" (AccessDenied) and the build carries on: ML is advisory and never changes a
+build's result.
+
+For build health to switch on, builds must be comparable: the same `PARALLEL_TESTS` (4 by default), no fault or
+mutant switched on. A schedule (**Build periodically**, e.g. `H */2 * * *` on lab-all) gathers them quickly.
+
 ### 4. The repository
 The jobs check the code out from GitHub: https://github.com/QMultiverse/GKES-lab (public, so no
 credentials are needed).
@@ -177,6 +198,36 @@ The parameters are configured here in Jenkins, not in the pipeline script: `lab-
   it; the next health check starts it again). `LAB_ENVIRONMENT`, `TEST_PLAN` and `PUBLISH_TO_XRAY` are not used.
 - Choice parameter **`SIMULATE_UNHEALTHY`**, choices `none` (first, so it is the default), `grpc`, `es`, `kafka`:
   see [Testing with a simulated outage](#testing-with-a-simulated-outage).
+
+`lab-mutation` (copy of `lab-grpc`, Script Path `jenkins/Jenkinsfile.mutation`; stage 3,
+[ml/README.md](../ml/README.md#mutants-phase-3d)) runs every suite once with no mutant, then once per deliberate
+bug in `mutation/mutants.json`, about an hour, and archives the kill matrix (`results/mutation/kill-matrix.json`;
+also kept in S3 below `ml/mutation/` when `EVIDENCE_BUCKET` is set). It never publishes to Xray. Its parameters
+replace the copied ones:
+- String **`MUTANTS`**, default `all` (or mutant ids separated by commas)
+- Choice **`PARALLEL_TESTS`**: `4` first, so the runs match lab-all's
+- Boolean **`STOP_DOCKER`**, ticked
+- Delete `LAB_ENVIRONMENT`, `TEST_PLAN`, `PUBLISH_TO_XRAY` and `UPLOAD_EVIDENCE`: not used
+- Build Triggers: none (run it on demand, e.g. after a change to the tests). The agent has one executor, so it
+  waits for a running lab-all build rather than sharing Docker with it.
+
+`lab-chaos` (copy of `lab-all`, Script Path `jenkins/Jenkinsfile.chaos`; stage 3, the chaos benchmark,
+[ml/README.md](../ml/README.md#the-chaos-benchmark-phase-3c)) runs all four suites like lab-all with one fault
+switched on, so ML can be scored on builds whose cause is known. It never publishes to Xray; its evidence goes
+to S3 and its ML insights judge it against lab-all's normal builds. Add one parameter to the copied ones:
+- Choice **`FAULT`**, the 14 faults, one per line: `consumer-slow:200`, `consumer-slow:1000`, `grpc-slow:50`, `grpc-slow:300`, `es-pause:10`, `es-pause:30`, `es-starved:0.5`, `es-starved:0.25`, `kafka-pause:5`, `kafka-pause:15`, `dead-letter-flood:50`, `dead-letter-flood:500`, `host-memory:4`, `host-memory:8`
+- Keep `PARALLEL_TESTS` at `4` (lab-all's), `UPLOAD_EVIDENCE` ticked (ML needs the evidence); `PUBLISH_TO_XRAY`
+  is ignored
+- No trigger: run it with **Build with Parameters**, each fault twice (28 builds, about 4 hours), when lab-all is
+  idle. `host-memory` never leaves the PC with less than 1.5 GB free.
+
+`lab-ml-train` (Script Path `jenkins/Jenkinsfile.ml-train`; no parameters needed) scores every ML model on the
+history in S3: lab-all's normal builds, lab-chaos's labelled builds and lab-mutation's latest kill matrix. It
+archives `results/ml/evaluation.md` (the results document), `evaluation.json` and `review-list.csv` (what ML asks
+a person to decide, as `ml/reviews.csv` rows with the decision empty), and keeps the scores and the model cards
+below `ml/` in the bucket. No Docker, no tests, nothing to Xray; about a minute. Trigger: **Build periodically**
+`H 6 * * 1` (weekly), and **Build after other projects are built**: `lab-chaos, lab-mutation`. Optional global
+variables: `ML_CHAOS_JOB`, `ML_BASELINE_JOB`, `ML_MUTATION_JOB` when the jobs have other names.
 
 ## Parameters
 

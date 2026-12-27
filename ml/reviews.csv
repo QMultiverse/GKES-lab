@@ -1,0 +1,9 @@
+date,kind,item,partner,decision,reason
+2026-12-26,redundant,SCRUM-27,,remove,"gRPC TC008 Search Multiple Departments: removed as redundant in review (commit 3c6e83e)"
+2026-12-26,redundant,SCRUM-33,,remove,"gRPC TC014 Verify Employee Data Integrity: removed as redundant in review (commit 3c6e83e)"
+2026-12-26,redundant,SCRUM-43,,remove,"Elasticsearch TC002 Ingest Sample Data Using DataFrame: removed as redundant in review (commit 3c6e83e)"
+2026-12-26,redundant,SCRUM-44,,remove,"Elasticsearch TC003 Ingest Data From CSV File: removed as redundant in review (commit 3c6e83e)"
+2026-12-26,redundant,SCRUM-58,,remove,"Kafka TC003 Produce Single Employee Event: removed as redundant in review (commit 3c6e83e)"
+2026-12-26,redundant,SCRUM-60,,remove,"Kafka TC005 Produce Multiple Employee Events: removed as redundant in review (commit 3c6e83e)"
+2026-12-26,redundant,SCRUM-61,,remove,"Kafka TC006 Verify Logstash Pipeline Metadata: removed as redundant in review (commit 3c6e83e)"
+2026-12-26,redundant,SCRUM-70,,remove,"Kafka TC015 Verify Index Naming Pattern: removed as redundant in review (commit 3c6e83e)"

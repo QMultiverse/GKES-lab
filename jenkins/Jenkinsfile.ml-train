@@ -1,0 +1,10 @@
+// Jenkins pipeline: the lab-ml-train job (stage 3 phase 3f). Scores every ML model on the history in S3
+// (lab-all's normal builds, lab-chaos's labelled builds, lab-mutation's latest kill matrix), writes the results
+// document and the review list, and keeps the scores and model cards below ml/ in the evidence bucket. No Docker,
+// no tests, nothing to Xray. The stages are in jenkins/lab-pipeline.groovy; job setup is in jenkins/README.md.
+
+node('lab-windows') {
+    checkout scm
+    def lab = load 'jenkins/lab-pipeline.groovy'
+    lab.mlTrain()
+}

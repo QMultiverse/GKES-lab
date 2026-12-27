@@ -37,6 +37,10 @@
                              or summarise the telemetry in a downloaded evidence zip or a folder of zips
   observability <up|down|status|check>  Prometheus, Pushgateway and Grafana (observability\README.md):
                              start (and leave running), stop, show the targets, or check the configuration
+  ml <status|insights|gaps> --history <folder>  stage 3 machine learning on past builds (ml\README.md): e.g.
+                             .\run.ps1 ml insights all --history <folder of evidence zips>; writes nothing to S3 or Xray
+  mutation [all|id,id]       the suites once with no mutant, then once per mutant (mutation\mutants.json), 4 tests
+                             at a time: results\mutation\<mutant>\output.xml and the kill matrix (about an hour)
 #>
 param(
     [Parameter(Position = 0)] [string] $Command = "help",
@@ -64,6 +68,8 @@ $Py = Join-Path $Root ".venv\Scripts\python.exe"
 $Results = Join-Path $Root "results"
 $GrpcPort = 50051
 $GrpcPidFile = Join-Path $Results "grpc-server.pid"
+$ChaosPidFile = Join-Path $Results "chaos.pid"
+$RunStartedFile = Join-Path $Results "run-started.txt"
 $env:PYTHONUTF8 = "1"
 
 function Write-Step([string] $Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
@@ -241,7 +247,12 @@ function Start-BackgroundGrpcServer([bool] $WithKafka) {
     Update-Certs
     New-Item -ItemType Directory -Force $Results | Out-Null
     $kafkaServers = if ($WithKafka) { "localhost:9092" } else { "" }
-    $line = "cmd.exe /c `"set PYTHONUTF8=1&& set GRPC_PORT=$GrpcPort&& set KAFKA_BOOTSTRAP_SERVERS=$kafkaServers&& " +
+    # LAB_MUTANT: empty except during a mutation run (Invoke-Mutation); a mutant id is letters, digits and dashes.
+    # LAB_FAULT: empty except in the chaos benchmark (e.g. grpc-slow:300)
+    $mutant = if ($env:LAB_MUTANT) { $env:LAB_MUTANT } else { "" }
+    if ($mutant -notmatch '^[a-z0-9-]*$') { throw "LAB_MUTANT '$mutant' is not a mutant id (mutation\mutants.json)" }
+    $fault = Get-LabFault
+    $line = "cmd.exe /c `"set PYTHONUTF8=1&& set GRPC_PORT=$GrpcPort&& set KAFKA_BOOTSTRAP_SERVERS=$kafkaServers&& set LAB_MUTANT=$mutant&& set LAB_FAULT=$fault&& " +
             "`"$Py`" grpc-service\server\employee_server.py > results\grpc-server.out.log 2> results\grpc-server.log`""
     $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create `
         -Arguments @{ CommandLine = $line; CurrentDirectory = $Root }
@@ -286,8 +297,77 @@ function Stop-BackgroundGrpcServer {
     Remove-Item $GrpcPidFile -Force
 }
 
+# The chaos benchmark's fault (stage 3 phase 3c; chaos\__init__.py): LAB_FAULT=<scenario>:<intensity>, or ""
+function Get-LabFault {
+    $fault = if ($env:LAB_FAULT -and $env:LAB_FAULT -ne "none") { $env:LAB_FAULT.Trim() } else { "" }
+    if ($fault -notmatch '^[a-z0-9.:-]*$') { throw "LAB_FAULT '$fault' is not a fault: see .venv\Scripts\python.exe -m chaos list" }
+    return $fault
+}
+
+# With LAB_FAULT set: checks it, applies what comes before the tests (es-starved), and starts what happens during
+# them (pauses, the flood, memory) in the background, through WMI like the gRPC server so that a Jenkins step
+# ending does not stop it. Its output goes to results\all\chaos.log, which the evidence keeps.
+# Delays (grpc-slow, consumer-slow) need nothing here: the services read LAB_FAULT.
+function Start-Chaos {
+    $fault = Get-LabFault
+    if (-not $fault) { return }
+    Stop-Chaos
+    & $Py -m chaos check $fault | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "LAB_FAULT '$fault' is not a fault: see .venv\Scripts\python.exe -m chaos list" }
+    & $Py -m chaos before $fault | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Could not apply the fault $fault (see above)" }
+    New-Item -ItemType Directory -Force (Join-Path $Results "all") | Out-Null
+    $secrets = if ($env:LAB_SECRETS_FILE) { $env:LAB_SECRETS_FILE } else { "" }
+    $line = "cmd.exe /c `"set PYTHONUTF8=1&& set LAB_FAULT=$fault&& set LAB_SECRETS_FILE=$secrets&& " +
+            "`"$Py`" -m chaos during > results\all\chaos.log 2>&1`""
+    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create `
+        -Arguments @{ CommandLine = $line; CurrentDirectory = $Root }
+    if ($created.ReturnValue -ne 0) { throw "Could not start the fault $fault (WMI error $($created.ReturnValue))" }
+    Set-Content -Path $ChaosPidFile -Value $created.ProcessId -Encoding ascii
+    Write-Step "Fault $fault switched on (process $($created.ProcessId)): results\all\chaos.log"
+}
+
+# Everything back as it was: the background fault stopped, Elasticsearch and Kafka unpaused, CPUs unlimited
+function Stop-Chaos {
+    if (Test-Path $ChaosPidFile) {
+        $id = [int](Get-Content $ChaosPidFile -Raw)
+        # Only ours: the saved process must still be the cmd running chaos (ids get reused)
+        $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -eq "cmd.exe" -and $_.CommandLine -like "*-m chaos during*" }
+        if ($proc) { taskkill /PID $id /T /F | Out-Null; Write-Step "Fault stopped (process $id)" }
+        Remove-Item $ChaosPidFile -Force
+    }
+    $fault = Get-LabFault
+    if ($fault) { & $Py -m chaos after $fault | Out-Host }
+}
+
+# When this run's services started (UTC): Save-ServiceLogs keeps the consumer's log from then on only
+function Set-RunStarted {
+    New-Item -ItemType Directory -Force $Results | Out-Null
+    Set-Content -Path $RunStartedFile -Value ([DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")) -Encoding ascii
+}
+
+# The services' logs of this run into results\<suite>\logs\ (stage 3 UC8: telemetry reduces them to templates;
+# the evidence zip keeps them, after its secret scan): the gRPC server's, and the consumer's since the run began.
+# Never stops a run: a log that cannot be read is left out.
+function Save-ServiceLogs([string] $Suite) {
+    $dir = Join-Path $Results "$Suite\logs"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $grpc = @("grpc-server.out.log", "grpc-server.log") | ForEach-Object { Join-Path $Results $_ } | Where-Object { Test-Path $_ }
+    if ($grpc) { Get-Content $grpc -Encoding UTF8 | Set-Content (Join-Path $dir "grpc-server.log") -Encoding UTF8 }
+    $since = if (Test-Path $RunStartedFile) { (Get-Content $RunStartedFile -Raw).Trim() } else { "" }
+    $running = docker ps --filter "name=^lab-kafka-consumer$" --format "{{.Names}}" 2>$null
+    if ($running -and $since) {
+        $previous = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+        try { docker logs --since $since lab-kafka-consumer 2>&1 | ForEach-Object { "$_" } |
+                Set-Content (Join-Path $dir "consumer.log") -Encoding UTF8 }
+        finally { $ErrorActionPreference = $previous }
+    }
+}
+
 function Start-Services {
     # Everything the suites need, once, leaving out services whose tests are skipped (--skip, health check)
+    Set-RunStarted
     $skipped = Get-SkippedServices
     $kafka = "kafka" -notin $skipped
     $es = "es" -notin $skipped
@@ -296,6 +376,7 @@ function Start-Services {
     elseif ($es) { Start-Stack "es" }
     # One server for the gRPC and end-to-end tests, publishing to Kafka (the end-to-end tests follow its events)
     if ("grpc" -notin $skipped) { Start-BackgroundGrpcServer $kafka }
+    Start-Chaos
 }
 
 function Stop-GrpcServer($Proc) {
@@ -332,6 +413,9 @@ function Assert-Suite([string] $Suite) {
 
 function Invoke-Robot([string] $Name, [string] $OutDir, [string] $Tests) {
     $outputDir = Join-Path $Results $OutDir
+    # The PC's free memory as the suite starts (results\<suite>\host.json -> telemetry build.host): stage 3 tells
+    # a slow build on a busy PC apart from a slow service. Never stops the run.
+    & $Py -m telemetry host --suite $OutDir | Out-Null
     if ($Parallel -gt 1) {
         # Pabot: the suite's tests split over N processes, results merged into the usual output.xml, log and
         # report. No PabotLib server: the tests share no locks, and two Pabot runs at once must not clash on its port.
@@ -406,6 +490,7 @@ function Merge-Results {
     & $Py -m robot.rebot --name "gRPC Kafka Elasticsearch lab" --outputdir (Join-Path $Results "all") --output output.xml $outputs | Out-Null
     # rebot exits with the number of failed tests: only 252 and above mean it could not combine them
     if ($LASTEXITCODE -ge 252) { throw "Combining the results failed" }
+    Save-ServiceLogs "all"
 }
 
 # --- Health check ------------------------------------------------------------------------------
@@ -497,6 +582,59 @@ function Show-Telemetry([string] $Target) {
         & $Py -m telemetry summary $Target | Out-Host
     }
     if ($LASTEXITCODE -ne 0) { throw "Telemetry failed: see the line above" }
+}
+
+# Mutation runs (stage 3 phase 3d, docs/design/stage-3-machine-learning.md section 10): all suites once with no
+# mutant (the baseline), then once per mutant with LAB_MUTANT set, which switches a deliberate bug on in the gRPC
+# server or the Java consumer. Each run's output.xml is kept in results\mutation\<mutant>\, then python -m ml
+# mutation builds the kill matrix: which tests catch which mutant. Publishes nothing (no Xray, no S3): the failures
+# here are the point. A mutant's run failing tests is expected; a run with no results is reported.
+function Invoke-Mutation([string] $Which) {
+    $all = @((Get-Content (Join-Path $Root "mutation\mutants.json") -Raw | ConvertFrom-Json).mutants)
+    if (-not $Which -or $Which -eq "all") { $chosen = $all } else {
+        $names = $Which -split ","
+        $unknown = @($names | Where-Object { $_ -notin $all.id })
+        if ($unknown) { throw "Unknown mutant(s): $($unknown -join ', '): see mutation\mutants.json" }
+        $chosen = @($all | Where-Object { $_.id -in $names })
+    }
+    $runs = @("none") + @($chosen | ForEach-Object { $_.id })
+    $out = Join-Path $Results "mutation"
+    Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $out | Out-Null
+    $workers = if ($Parallel -gt 1) { $Parallel } else { 4 }
+    $missing = @()
+    try {
+        foreach ($m in $runs) {
+            Write-Step "Mutation run $([array]::IndexOf($runs, $m) + 1) of $($runs.Count): $m"
+            if ($m -eq "none") { Remove-Item Env:LAB_MUTANT -ErrorAction SilentlyContinue } else { $env:LAB_MUTANT = $m }
+            foreach ($s in @($Suites.Keys) + @("all")) {
+                Remove-Item (Join-Path $Results "$s\output.xml") -ErrorAction SilentlyContinue
+            }
+            # A separate PowerShell, as "test all --parallel" would be run by hand; it inherits LAB_MUTANT, and
+            # Docker recreates the consumer when LAB_MUTANT changes
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath test all --parallel $workers |
+                Out-File (Join-Path $out "$m.console.log") -Encoding utf8
+            $output = Join-Path $Results "all\output.xml"
+            if (Test-Path $output) {
+                New-Item -ItemType Directory -Force (Join-Path $out $m) | Out-Null
+                Copy-Item $output (Join-Path $out "$m\output.xml")
+                Write-Host "  results kept in results\mutation\$m"
+            } else {
+                $missing += $m
+                Write-Warning "No results for $m (see results\mutation\$m.console.log)"
+            }
+        }
+    } finally {
+        Remove-Item Env:LAB_MUTANT -ErrorAction SilentlyContinue
+        # Back to the code without mutants: the consumer is recreated without LAB_MUTANT on its next start
+        Stop-BackgroundGrpcServer
+    }
+    if (@($chosen | Where-Object { $_.component -eq "consumer" })) {
+        Write-Step "Recreating the consumer without a mutant"
+        Start-Stack "kafka"
+    }
+    & $Py -m ml mutation --results $out --json (Join-Path $out "kill-matrix.json") | Out-Host
+    if ($missing) { throw "No results for: $($missing -join ', ')" }
 }
 
 # Observability (docs/design/stage-2-observability.md): the always-on Prometheus, Pushgateway and Grafana of
@@ -597,7 +735,7 @@ switch ($Command) {
         Write-Step "Setup complete. Try: .\run.ps1 test grpc"
     }
     "up" { if (-not $Target) { throw "Say which group: es, kafka or all." }; Start-Stack $Target }
-    "down" { Stop-BackgroundGrpcServer; docker compose --profile all down }
+    "down" { Stop-Chaos; Stop-BackgroundGrpcServer; docker compose --profile all down }
     "clean" { docker compose --profile all down -v }
     "status" {
         docker compose --profile all ps
@@ -640,11 +778,12 @@ switch ($Command) {
                     Write-Host ("{0,-6} {1}" -f $s, $(if ($rc -eq 0) { "passed" } else { "FAILED (exit $rc)" }))
                     if ($rc -ne 0) { $failed += $s }
                 }
-            } finally { Stop-BackgroundGrpcServer }
+            } finally { Stop-Chaos; Stop-BackgroundGrpcServer }
             Merge-Results
             if ($failed.Count -gt 0) { Write-Host "Failed suites: $($failed -join ', ')" -ForegroundColor Red; exit 1 }
             Write-Host "All suites passed. Report: results\all\report.html" -ForegroundColor Green
         } elseif ($Target -eq "all") {
+            Set-RunStarted
             $failed = @()
             foreach ($s in $Suites.Keys) {
                 $rc = Invoke-Suite $s
@@ -654,7 +793,10 @@ switch ($Command) {
             if ($failed.Count -gt 0) { Write-Host "Failed suites: $($failed -join ', ')" -ForegroundColor Red; exit 1 }
             Write-Host "All suites passed. Report: results\all\report.html" -ForegroundColor Green
         } else {
+            if (-not $NoStart) { Set-RunStarted }
             $rc = Invoke-Suite $Target
+            # One suite on its own (not one of several started by "services"): its logs go with its results
+            if (-not $NoStart) { Save-ServiceLogs $Target }
             Write-Host "Report: results\$Target\report.html"
             exit $rc
         }
@@ -665,7 +807,7 @@ switch ($Command) {
         if ($Target) { $script:RobotArgs = @($Target) + $RobotArgs }
         Start-Services
     }
-    "services-stop" { Stop-BackgroundGrpcServer }
+    "services-stop" { Stop-Chaos; Stop-BackgroundGrpcServer }
     "xray-preview" { Assert-Venv; Show-XrayPreview $Target }
     # exit 0: rebot leaves the number of failed tests as the exit code, which Jenkins would take as a failed step
     "combine" { Assert-Venv; Merge-Results; Write-Host "Report: results\all\report.html"; exit 0 }
@@ -675,6 +817,9 @@ switch ($Command) {
     "evidence-verify" { Assert-Venv; Test-Evidence $Target }
     "telemetry" { Assert-Venv; Show-Telemetry $Target }
     "observability" { Invoke-Observability $Target }
+    "mutation" { Assert-Venv; Invoke-Mutation $Target }
+    # Stage 3 (ml\README.md): the arguments go to python -m ml as they are
+    "ml" { Assert-Venv; & $Py -m ml $Target @RobotArgs; exit $LASTEXITCODE }
     "xray-create" { Assert-Venv; New-XrayTests $Target }
-    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 40) | Select-Object -Skip 1 -First 38 }
+    default { Get-Help $PSCommandPath -Full | Out-Null; (Get-Content $PSCommandPath -TotalCount 44) | Select-Object -Skip 1 -First 42 }
 }

@@ -1,0 +1,2 @@
+job,build,label,component,note
+lab-all,21,incident,host,"The PC had just woken from standby with about 0.4 GB of memory free; all tests passed but the pipeline was about 20 times slower"

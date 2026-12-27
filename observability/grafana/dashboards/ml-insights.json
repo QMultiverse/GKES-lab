@@ -1,7 +1,7 @@
 {
   "uid": "lab-ml-insights",
   "title": "ML Insights",
-  "description": "Machine learning on the lab's telemetry (stage 3): unusual builds, flagged tests, duplicate candidates.",
+  "description": "Machine learning on the lab's own builds (stage 3, ml/): build health, changes, flaky tests, run time, triage.",
   "tags": [
     "gkes-lab"
   ],
@@ -65,20 +65,20 @@
       "title": "About this dashboard",
       "options": {
         "mode": "markdown",
-        "content": "Filled in **stage 3** (machine learning): each build's anomaly score from an unsupervised model (Isolation Forest) trained on the telemetry in the S3 evidence, the tests it flags and why, and duplicate-test candidates for review. Until then the panels below show no data."
+        "content": "Each build's **ML insights** (stage 3, `ml/README.md`), pushed by the Jenkins stage *ML insights* (`python -m ml share --push`). Advisory only: nothing here changes a build's result. The figures are the job's last build; Prometheus keeps them over time, so each build is a step. The review list and the full evaluation are in the lab-ml-train job."
       },
       "id": 1,
       "gridPos": {
         "x": 0,
         "y": 0,
         "w": 24,
-        "h": 4
+        "h": 3
       }
     },
     {
-      "type": "timeseries",
-      "title": "Anomaly score, per build",
-      "description": "",
+      "type": "stat",
+      "title": "Last build judged",
+      "description": "The build these figures belong to and the verdict (collecting, normal or unusual)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -90,8 +90,397 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "lab_ml_anomaly_score{job=\"$job\"}",
+          "expr": "lab_ml_build_info{job=\"$job\", source=\"ml\"}",
+          "legendFormat": "#{{build}} {{commit}}: {{verdict}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 2,
+      "gridPos": {
+        "x": 0,
+        "y": 3,
+        "w": 6,
+        "h": 4
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Build statistics",
+      "description": "UC1: robust z on every figure, against the comparable builds",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "lab_ml_health_unusual{job=\"$job\", source=\"ml\"}",
+          "legendFormat": "health",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "normal",
+                  "color": "green"
+                },
+                "1": {
+                  "text": "unusual",
+                  "color": "orange"
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 3,
+      "gridPos": {
+        "x": 6,
+        "y": 3,
+        "w": 3,
+        "h": 4
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Changes over time",
+      "description": "UC2: series with a change point (Bayesian online change-point detection)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "lab_ml_changepoints{job=\"$job\", source=\"ml\"}",
+          "legendFormat": "changes",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 4,
+      "gridPos": {
+        "x": 9,
+        "y": 3,
+        "w": 3,
+        "h": 4
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Tests outside their range",
+      "description": "UC7: tests whose time fell outside their 80% predicted range",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "lab_ml_runtime_outside{job=\"$job\", source=\"ml\"}",
+          "legendFormat": "tests",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 5,
+      "gridPos": {
+        "x": 12,
+        "y": 3,
+        "w": 4,
+        "h": 4
+      }
+    },
+    {
+      "type": "stat",
+      "title": "New log templates",
+      "description": "UC8: service log templates (Drain) never seen in the comparable builds",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "lab_ml_new_log_templates{job=\"$job\", source=\"ml\"}",
+          "legendFormat": "templates",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 6,
+      "gridPos": {
+        "x": 16,
+        "y": 3,
+        "w": 4,
+        "h": 4
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Failures seen before",
+      "description": "UC8: the build's failures like earlier ones (yes) and new ones (no)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "lab_ml_triage_seen_before{job=\"$job\", source=\"ml\"}",
+          "legendFormat": "{{seen}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 7,
+      "gridPos": {
+        "x": 20,
+        "y": 3,
+        "w": 4,
+        "h": 4
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Anomaly score (Isolation Forest), per build",
+      "description": "UC1 layers 2 and 3: from 20 comparable builds; a p-value at or below 0.05 is an alarm",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "lab_ml_anomaly_score{job=\"$job\", source=\"ml\"}",
           "legendFormat": "score"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "lab_ml_anomaly_p_value{job=\"$job\", source=\"ml\"}",
+          "legendFormat": "p-value"
         }
       ],
       "fieldConfig": {
@@ -118,10 +507,121 @@
           "sort": "desc"
         }
       },
-      "id": 2,
+      "id": 8,
       "gridPos": {
         "x": 0,
-        "y": 4,
+        "y": 7,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Predicted build time per Pabot setting",
+      "description": "UC7: each suite simulated on 1, 2, 4 and 8 processes; the build is its slowest suite",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "lab_ml_runtime_seconds{job=\"$job\", source=\"ml\", which=\"median\"}",
+          "legendFormat": "{{processes}} processes"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "always",
+            "spanNulls": false,
+            "lineInterpolation": "stepAfter",
+            "pointSize": 5
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 9,
+      "gridPos": {
+        "x": 12,
+        "y": 7,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "table",
+      "title": "Flaky tests (posterior failure rate)",
+      "description": "UC4: Beta-Binomial over the normal builds; tests of note only",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "lab_ml_flaky_rate{job=\"$job\", source=\"ml\"}",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Value",
+            "desc": true
+          }
+        ]
+      },
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "instance": true,
+              "job": true,
+              "source": true
+            },
+            "renameByName": {
+              "Value": "failure rate"
+            }
+          }
+        }
+      ],
+      "id": 10,
+      "gridPos": {
+        "x": 0,
+        "y": 15,
         "w": 12,
         "h": 8
       }
@@ -129,7 +629,7 @@
     {
       "type": "table",
       "title": "Tests flagged in the last build",
-      "description": "",
+      "description": "UC1: the test times furthest from usual",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -141,7 +641,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "lab_ml_flagged_test{job=\"$job\"}",
+          "expr": "lab_ml_flagged_test{job=\"$job\", source=\"ml\"}",
           "legendFormat": "__auto",
           "instant": true,
           "range": false,
@@ -168,24 +668,28 @@
             "excludeByName": {
               "Time": true,
               "__name__": true,
-              "instance": true
+              "instance": true,
+              "job": true,
+              "source": true
             },
-            "renameByName": {}
+            "renameByName": {
+              "Value": "robust z"
+            }
           }
         }
       ],
-      "id": 3,
+      "id": 11,
       "gridPos": {
         "x": 12,
-        "y": 4,
+        "y": 15,
         "w": 12,
         "h": 8
       }
     },
     {
       "type": "table",
-      "title": "Duplicate-test candidates",
-      "description": "",
+      "title": "Likely cause (unusual builds)",
+      "description": "UC3: personalised PageRank over the dependency graph",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -197,7 +701,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "lab_ml_duplicate_candidate",
+          "expr": "lab_ml_root_cause{job=\"$job\", source=\"ml\"}",
           "legendFormat": "__auto",
           "instant": true,
           "range": false,
@@ -224,18 +728,22 @@
             "excludeByName": {
               "Time": true,
               "__name__": true,
-              "instance": true
+              "instance": true,
+              "job": true,
+              "source": true
             },
-            "renameByName": {}
+            "renameByName": {
+              "Value": "PageRank score"
+            }
           }
         }
       ],
-      "id": 4,
+      "id": 12,
       "gridPos": {
         "x": 0,
-        "y": 12,
+        "y": 23,
         "w": 24,
-        "h": 8
+        "h": 6
       }
     }
   ]

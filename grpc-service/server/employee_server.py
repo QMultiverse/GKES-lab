@@ -23,8 +23,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'generated'))
 import employee_pb2
 import employee_pb2_grpc
 
+import faults
 import grpc_metrics
+import mutants
 from kafka_publisher import NullPublisher, create_publisher
+from mutants import on as mutant
 
 CERT_DIR = Path(os.environ.get('LAB_CERT_DIR') or Path(__file__).resolve().parents[2] / 'certs')
 
@@ -111,8 +114,11 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
         
         with self._lock:
             emp = dict(self.employees[request.id]) if request.id in self.employees else None
+            if mutant('g03-get-off-by-one') and emp is not None and request.id + 1 in self.employees:
+                emp = dict(self.employees[request.id + 1])
         if emp is None:
-            context.set_code(grpc.StatusCode.NOT_FOUND)
+            context.set_code(grpc.StatusCode.INTERNAL if mutant('g02-get-missing-internal')
+                             else grpc.StatusCode.NOT_FOUND)
             context.set_details(f'Employee with ID {request.id} not found')
             return employee_pb2.EmployeeResponse()
         
@@ -129,7 +135,7 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
         
         return employee_pb2.EmployeeListResponse(
             employees=employees_list,
-            total_count=len(employees_list)
+            total_count=len(employees_list) - (1 if mutant('g09-count-off-by-one') else 0)
         )
     
     def CreateEmployee(self, request, context):
@@ -138,11 +144,12 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
         
         with self._lock:
             employee_id = self.next_id
-            self.next_id += 1
+            if not mutant('g04-create-reuses-id'):
+                self.next_id += 1
             new_employee = {
                 'id': employee_id,
                 'name': request.name,
-                'email': request.email,
+                'email': '' if mutant('g05-create-drops-email') else request.email,
                 'department': request.department,
                 'age': request.age,
                 'salary': request.salary,
@@ -151,7 +158,8 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
             self.employees[employee_id] = new_employee
             new_employee = dict(new_employee)
         
-        self.publisher.publish('employee_created', new_employee)
+        self.publisher.publish('employee_added' if mutant('g12-create-event-type') else 'employee_created',
+                               new_employee)
         
         return employee_pb2.EmployeeResponse(**new_employee)
     
@@ -166,7 +174,7 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
                     'email': request.email,
                     'department': request.department,
                     'age': request.age,
-                    'salary': request.salary
+                    **({} if mutant('g06-update-ignores-salary') else {'salary': request.salary})
                 })
                 updated = dict(self.employees[request.id])
             else:
@@ -176,7 +184,8 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
             context.set_details(f'Employee with ID {request.id} not found')
             return employee_pb2.EmployeeResponse()
         
-        self.publisher.publish('employee_updated', updated)
+        if not mutant('g11-no-update-event'):
+            self.publisher.publish('employee_updated', updated)
         return employee_pb2.EmployeeResponse(**updated)
     
     def DeleteEmployee(self, request, context):
@@ -184,10 +193,13 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
         print(f"DeleteEmployee called with ID: {request.id}")
         
         with self._lock:
-            deleted = self.employees.pop(request.id, None)
+            if mutant('g07-delete-keeps-employee'):
+                deleted = dict(self.employees[request.id]) if request.id in self.employees else None
+            else:
+                deleted = self.employees.pop(request.id, None)
         if deleted is None:
             return employee_pb2.DeleteResponse(
-                success=False,
+                success=mutant('g08-delete-missing-succeeds'),
                 message=f'Employee with ID {request.id} not found'
             )
         
@@ -205,12 +217,12 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
         matching_employees = [
             employee_pb2.EmployeeResponse(**emp)
             for emp in self._snapshot()
-            if emp['department'] == request.department
+            if emp['department'] == request.department or mutant('g01-search-ignores-department')
         ]
         
         return employee_pb2.EmployeeListResponse(
             employees=matching_employees,
-            total_count=len(matching_employees)
+            total_count=len(matching_employees) - (1 if mutant('g09-count-off-by-one') else 0)
         )
     
     def StreamEmployees(self, request, context):
@@ -218,7 +230,7 @@ class EmployeeServicer(employee_pb2_grpc.EmployeeServiceServicer):
         print("StreamEmployees called")
         
         # From a copy: employees created or deleted during the stream do not break it
-        for emp in self._snapshot():
+        for emp in self._snapshot()[1 if mutant('g10-stream-skips-first') else 0:]:
             yield employee_pb2.EmployeeResponse(**emp)
             time.sleep(0.1)  # Simulate streaming delay
 
@@ -228,8 +240,11 @@ def serve(port=None):
     port = port or int(os.environ.get('GRPC_PORT', '50051'))
     publisher = create_publisher()
     # Every call is counted and timed for Prometheus (grpc_metrics.py; served on 127.0.0.1:9464)
+    # The chaos benchmark's grpc-slow fault (LAB_FAULT) waits inside the metrics, so the metrics see it
+    slow = faults.delay_ms()
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=10),
-                         interceptors=[grpc_metrics.MetricsInterceptor()])
+                         interceptors=[grpc_metrics.MetricsInterceptor()]
+                         + ([faults.SlowInterceptor(slow)] if slow else []))
     employee_pb2_grpc.add_EmployeeServiceServicer_to_server(
         EmployeeServicer(publisher), server
     )
@@ -238,6 +253,12 @@ def serve(port=None):
     server.add_secure_port(server_address, server_credentials())
     
     metrics_port = grpc_metrics.start_endpoint()
+    if slow:
+        print(f'WARNING: fault grpc-slow is switched on (LAB_FAULT): {slow:g} ms on every call, for the chaos '
+              'benchmark only')
+    if mutants.ACTIVE:
+        print(f'WARNING: mutant {mutants.ACTIVE} is switched on (LAB_MUTANT): this server has a deliberate bug, '
+              'for a mutation run only')
     print(f'Starting gRPC server on {server_address} (mTLS, certificates from {CERT_DIR}); metrics: '
           f'{f"http://127.0.0.1:{metrics_port}/metrics" if metrics_port else "off"}')
     server.start()

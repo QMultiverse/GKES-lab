@@ -7,6 +7,8 @@ Build telemetry (design: docs/design/stage-1-build-telemetry.md).
                                               Grafana's Test trends dashboard)
     python -m telemetry summary TARGET        summarise telemetry: TARGET is a suite (its last results), an
                                               evidence zip, a telemetry.json, or a folder of zips
+    python -m telemetry host --suite kafka    write results/<suite>/host.json: the PC's free memory now
+                                              (run.ps1 does it as each suite starts)
 
 build exits 1, writing nothing, when the results cannot be read or the telemetry breaks its contract: Jenkins
 then warns and uploads the evidence without it. It asks Prometheus (PROMETHEUS_URL, default 127.0.0.1:9090)
@@ -20,7 +22,7 @@ import statistics
 import sys
 from pathlib import Path
 
-from telemetry import build, push, read, snapshot
+from telemetry import build, host, push, read, snapshot
 from telemetry.contract import TelemetryError, check
 
 SUITES = ["grpc", "es", "kafka", "e2e", "all"]
@@ -112,6 +114,16 @@ def cmd_push(args):
     return 0
 
 
+def cmd_host(args):
+    from evidence import bundle
+
+    target = host.write(bundle.RESULTS / args.suite)
+    sample = json.loads(target.read_text(encoding="utf-8"))
+    print(f"Host: {sample['free_memory_mb']} MB of {sample['total_memory_mb']} MB free "
+          f"({sample['memory_load_pct']}% in use), written to {target}")
+    return 0
+
+
 def cmd_summary(args):
     docs, skipped = _documents(args.target)
     for line in summary_lines(docs):
@@ -134,9 +146,12 @@ def main(argv=None):
     p.add_argument("--suite", required=True, choices=SUITES)
     s = sub.add_parser("summary", help="summarise telemetry")
     s.add_argument("target", help="a suite, an evidence zip, a telemetry.json, or a folder of zips")
+    h = sub.add_parser("host", help="write results/<suite>/host.json")
+    h.add_argument("--suite", required=True, choices=SUITES)
     args = parser.parse_args(argv)
     try:
-        return {"build": cmd_build, "push": cmd_push, "summary": cmd_summary}[args.command](args)
+        return {"build": cmd_build, "push": cmd_push, "summary": cmd_summary,
+                "host": cmd_host}[args.command](args)
     except (TelemetryError, OSError, ValueError) as error:
         label = {"build": "Telemetry not written", "push": "Telemetry not pushed"}.get(args.command, "ERROR")
         print(f"{label}: {error}", file=sys.stderr)

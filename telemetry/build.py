@@ -6,7 +6,9 @@ A build's telemetry, from its Robot output.xml alone:
             for (e.g. Kafka -> consumer -> Elasticsearch), and how many checks it needed
     build   totals, durations per suite, the Pabot setting, the Xray Test Execution, Robot's version; and
             service_metrics: what the services did during the run, asked of Prometheus (snapshot.py), or null
-            when the observability stack is not running
+            when the observability stack is not running; host: the PC's free memory when the run started
+            (host.py); fault_injection and mutant: a fault or planted defect switched on for this build
+            (stage 3: such builds are labelled data, never normal ones), or null
 
 Written to results/<suite>/telemetry.json, where the evidence package zips it with the rest of the results.
 """
@@ -75,7 +77,8 @@ def _polls(keyword):
     return 1 + sum(1 for m in keyword.iter("msg") if "waiting for" in (m.text or "").lower())
 
 
-def from_output_xml(data, output_xml, info, xray_execution=None, parallel_tests=None):
+def from_output_xml(data, output_xml, info, xray_execution=None, parallel_tests=None, fault_injection=None,
+                    mutant=None, host=None):
     """
     The telemetry document for one build. data: output.xml's bytes; output_xml: its path in the evidence (e.g.
     all/output.xml); info: evidence.bundle.build_info() (or the manifest of an older zip).
@@ -140,6 +143,9 @@ def from_output_xml(data, output_xml, info, xray_execution=None, parallel_tests=
         "xray_test_execution": xray_execution,
         "robot_version": version.group(0) if version else "",
         "service_metrics": None,
+        "fault_injection": fault_injection,
+        "mutant": mutant,
+        "host": host,
     }
     return {
         "schema_version": SCHEMA_VERSION,
@@ -156,6 +162,12 @@ def parallel_tests():
     return int(value) if value.isdigit() else None
 
 
+def switched_on(name):
+    """The value of a stage 3 switch (LAB_FAULT, LAB_MUTANT), or None when it is unset, empty or "none"."""
+    value = (os.environ.get(name) or "").strip()
+    return value if value and value.lower() != "none" else None
+
+
 def write(suite, results=None, snapshot=None):
     """
     Builds results/<suite>/telemetry.json from results/<suite>/output.xml and returns (path, document, note). An
@@ -164,6 +176,8 @@ def write(suite, results=None, snapshot=None):
     service_metrics is null, when it is.
     """
     from evidence import bundle  # the build's identity and Xray execution, exactly as the evidence has them
+    from telemetry import host as host_sample
+    from telemetry import logs as log_templates
     from telemetry import snapshot as service_snapshot
 
     results = results or bundle.RESULTS
@@ -174,8 +188,12 @@ def write(suite, results=None, snapshot=None):
     if not output.exists():
         raise TelemetryError(f"{output} not found: did the tests run?")
     doc = from_output_xml(output.read_bytes(), f"{suite}/output.xml", bundle.build_info(),
-                          bundle.xray_execution(suite, results), parallel_tests())
+                          bundle.xray_execution(suite, results), parallel_tests(), switched_on("LAB_FAULT"),
+                          switched_on("LAB_MUTANT"), host_sample.pick(results, suite))
     doc["build"]["service_metrics"], note = (snapshot or service_snapshot.take)(doc["build"]["started"])
+    summary = log_templates.summarize(folder / log_templates.FOLDER)  # the services' logs, saved by run.ps1
+    if summary is not None:
+        doc["build"]["log_templates"] = summary
     check(doc)
     target.write_text(json.dumps(doc, indent=1), encoding="utf-8")
     return target, doc, note

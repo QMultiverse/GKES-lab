@@ -1,0 +1,11 @@
+// Jenkins pipeline: the lab-chaos job (stage 3 phase 3c), the chaos benchmark. Runs all four suites like lab-all,
+// with one fault switched on (the FAULT parameter, e.g. es-pause:30; chaos/__init__.py lists them), so ML can be
+// scored on builds where the cause is known. Nothing is published to Xray; the evidence goes to S3 and the ML
+// insights judge the build against lab-all's normal builds. The stages are in jenkins/lab-pipeline.groovy; job
+// setup is in jenkins/README.md.
+
+node('lab-windows') {
+    checkout scm
+    def lab = load 'jenkins/lab-pipeline.groovy'
+    lab.run(suites: ['grpc', 'kafka', 'es', 'e2e'], usesDocker: true, chaos: true)
+}

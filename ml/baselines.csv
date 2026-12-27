@@ -1,0 +1,2 @@
+job,from_build,reason
+lab-all,18,"Kafka tests moved to the Java client and 8 redundant tests removed (commit 3c6e83e): earlier builds are not comparable"

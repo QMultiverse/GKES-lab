@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   GKES-lab test evidence: a private, encrypted, versioned S3 bucket that keeps each Jenkins build's results for
-  a limited time, and an IAM user for Jenkins that may only add, read and list evidence (never delete it).
-  Setup, checks and teardown: infra/README.md.
+  a limited time, and an IAM user for Jenkins that may only add, read and list evidence and the ML data built
+  from it (never delete either). Setup, checks and teardown: infra/README.md.
 
 Parameters:
   RetentionDays:
@@ -15,6 +15,11 @@ Parameters:
     Default: 30
     MinValue: 1
     Description: Days an overwritten or deleted file's previous version is kept (versioning)
+  MlRetentionDays:
+    Type: Number
+    Default: 730
+    MinValue: 1
+    Description: Days ML's data (dataset snapshots, model cards, insights below ml/) is kept
 
 Resources:
   EvidenceBucket:
@@ -55,6 +60,19 @@ Resources:
             Status: Enabled
             Prefix: evidence/
             ExpiredObjectDeleteMarker: true
+          # ML's data outlives the evidence it was built from: a dataset snapshot keeps each build's telemetry
+          - Id: expire-ml
+            Status: Enabled
+            Prefix: ml/
+            ExpirationInDays: !Ref MlRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref OldVersionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: remove-expired-ml-delete-markers
+            Status: Enabled
+            Prefix: ml/
+            ExpiredObjectDeleteMarker: true
       Tags:
         - Key: project
           Value: gkes-lab
@@ -85,7 +103,7 @@ Resources:
     Properties:
       UserName: lab-jenkins-evidence
       Policies:
-        - PolicyName: evidence-add-read-list
+        - PolicyName: evidence-add-read-list  # and ml/ since stage 3
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
@@ -96,6 +114,13 @@ Resources:
                   - s3:GetObject
                   - s3:GetObjectAttributes
                 Resource: !Sub "${EvidenceBucket.Arn}/evidence/*"
+              # Stage 3: dataset snapshots, model cards and insights (ml/store.py writes only below ml/)
+              - Sid: AddAndReadMlData
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub "${EvidenceBucket.Arn}/ml/*"
               - Sid: ListEvidence
                 Effect: Allow
                 Action: s3:ListBucket
@@ -105,6 +130,8 @@ Resources:
                     s3:prefix:
                       - "evidence/"
                       - "evidence/*"
+                      - "ml/"
+                      - "ml/*"
               # Never delete, even if a wider permission is added to this user later
               - Sid: NeverDeleteEvidence
                 Effect: Deny

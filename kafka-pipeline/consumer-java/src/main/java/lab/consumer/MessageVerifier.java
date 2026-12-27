@@ -77,7 +77,8 @@ public final class MessageVerifier {
             return Problem.BAD_SIGNATURE;
         }
         // Too old (a replay), or too far in the future (a clock that is wrong, or a forged time)
-        if (Duration.between(Instant.ofEpochSecond(seconds), now).abs().compareTo(maxAge) > 0) {
+        if (!Mutants.on("c04-no-expiry-check")
+                && Duration.between(Instant.ofEpochSecond(seconds), now).abs().compareTo(maxAge) > 0) {
             return Problem.EXPIRED;
         }
         byte[] expected = HexFormat.of().formatHex(sign(topic, signedAt, messageKey, value))

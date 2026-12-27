@@ -34,8 +34,10 @@ ANSWERS = {  # a fragment of each query -> its result: (labels, value), or (labe
     'grpc_server_handled_total{grpc_code!="OK"}[': [({"grpc_code": "NOT_FOUND"}, [0, 4]),
                                                      ({"grpc_code": "INVALID_ARGUMENT"}, [0, 3, 5])],
     # two gRPC server processes in one run (the gRPC suite, then end to end): the drop is the restart
-    "grpc_server_handled_total[": [({"grpc_method": "GetEmployee"}, [0, 300, 330, 0, 50]),
-                                   ({"grpc_method": "ListEmployees"}, [0, 32])],
+    "grpc_server_handled_total[": [({"grpc_method": "GetEmployee", "grpc_code": "OK"}, [0, 300, 330, 0, 50]),
+                                   ({"grpc_method": "ListEmployees", "grpc_code": "OK"}, [0, 30]),
+                                   ({"grpc_method": "ListEmployees", "grpc_code": "INTERNAL"}, [0, 2]),
+                                   ({"grpc_method": "DeleteEmployee", "grpc_code": "OK"}, [0, 0])],
     "lab_consumer_records_total[": [({"topic": "employee-events"}, [0, 0, 236])],
     "lab_consumer_indexed_total[": [({}, [0, 120, 220])],
     "lab_consumer_dead_letters_total[": [({"reason": "bad-signature"}, [0, 1, 2]), ({"reason": "unsigned"}, [0, 1]),
@@ -68,6 +70,8 @@ class SnapshotTest(unittest.TestCase):
             "consumer_records": 236, "consumer_indexed": 220,
             "dead_letters": {"bad-signature": 2, "unsigned": 1}, "consumer_lag_max": 14,
             "bulk_p95_s": 0.031, "end_to_end_p95_s": None, "es_status": "green", "targets_down": ["es-exporter"],
+            # only methods and codes that happened (DeleteEmployee stayed at 0)
+            "grpc_by_method": {"GetEmployee": {"OK": 380}, "ListEmployees": {"OK": 30, "INTERNAL": 2}},
         })
         self.assertEqual(snapshot.problems(metrics), [])
 
@@ -119,6 +123,7 @@ class SnapshotTest(unittest.TestCase):
                 (lambda m: m.update(dead_letters={"unsigned": 1.5}), "dead_letters must map reasons"),
                 (lambda m: m.update(es_status="blue"), "es_status must be"),
                 (lambda m: m.update(targets_down="es-exporter"), "targets_down must be a list"),
+                (lambda m: m.update(grpc_by_method={"GetEmployee": 3}), "grpc_by_method must map methods"),
             ]:
                 broken = copy.deepcopy(good)
                 change(broken)

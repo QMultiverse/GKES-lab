@@ -30,6 +30,7 @@ makes this one unique):
 | Versioning | on | an overwritten file keeps its previous version: evidence cannot be silently replaced |
 | Lifecycle: `expire-evidence` | files under `evidence/` deleted after 180 days; previous versions after 30 days | the retention; keeps the cost near zero with no manual clean-up |
 | Lifecycle: `remove-expired-delete-markers` | removes the markers left once old versions are gone | housekeeping |
+| Lifecycle: `expire-ml` (and its delete-marker rule) | files under `ml/` deleted after 730 days; previous versions after 30 days | stage 3's datasets, model cards and insights outlive the evidence they came from, so models can learn from two years of builds |
 | Bucket policy: `DenyInsecureTransport` | anything not sent over HTTPS is refused | encrypted in transit too |
 | Object Lock | off | Object Lock could not be turned off again, and would stop the teardown; the no-delete permission below is enough for a demo |
 
@@ -39,7 +40,8 @@ makes this one unique):
 | Allowed | Only on |
 |---|---|
 | add files (`s3:PutObject`), read them (`s3:GetObject`, `s3:GetObjectAttributes` for checksums) | `evidence/*` in this bucket |
-| list files (`s3:ListBucket`) | the `evidence/` folder of this bucket |
+| add and read ML data (`s3:PutObject`, `s3:GetObject`) | `ml/*` in this bucket (stage 3) |
+| list files (`s3:ListBucket`) | the `evidence/` and `ml/` folders of this bucket |
 | **denied, always:** delete files or versions, change the lifecycle, versioning or bucket policy, delete the bucket | this bucket |
 
 So a leaked key cannot delete or replace evidence (an overwrite keeps the previous version), cannot touch any
@@ -67,7 +69,7 @@ In CloudFormation, with London selected:
 2. **Choose an existing template** → **Upload a template file** → **Choose file** → select
    `infra\evidence-bucket.yaml` from this repository → **Next**.
 3. **Stack name:** `gkes-lab-evidence`. **Parameters:** keep the defaults (`RetentionDays` 180,
-   `OldVersionDays` 30) → **Next**.
+   `MlRetentionDays` 730, `OldVersionDays` 30) → **Next**.
 4. **Configure stack options:** change nothing → **Next**.
 5. **Review:** at the bottom, tick **"I acknowledge that AWS CloudFormation might create IAM resources with
    custom names"** (the template names its user `lab-jenkins-evidence`) → **Submit**.
@@ -195,7 +197,12 @@ upload outside Jenkins is refused).
 
 - **Retention** is automatic: S3 deletes each file 180 days after its upload, and previous versions 30 days
   after they were replaced. To change it, update the stack (CloudFormation → the stack → **Update** → **Use
-  existing template**) with other `RetentionDays` / `OldVersionDays`.
+  existing template**) with other `RetentionDays` / `MlRetentionDays` / `OldVersionDays`.
+- **After a change to the template** (e.g. stage 3 added the `ml/` area): CloudFormation → `gkes-lab-evidence`
+  → **Update** → **Replace existing template** → **Upload a template file** → `infra\evidence-bucket.yaml` →
+  **Next** → keep the parameters → **Next** → **Next** → tick the IAM acknowledgement → read the change set
+  (for stage 3: the bucket and the user are *Modify*, never *Replace*) → **Submit**. The access key and the
+  evidence stay as they are.
 - **Rotate the access key every 90 days:** IAM → the user → Security credentials → **Create access key** (a user
   may have two) → update the `aws-evidence` credential in Jenkins with the new pair → run a build → back in
   IAM, **Deactivate** the old key, then **Delete** it.
@@ -206,7 +213,7 @@ upload outside Jenkins is refused).
 
 When the lab is finished, about 10 minutes:
 
-1. **Keep what you want (optional):** S3 → the bucket → `evidence/` → select → **Download**.
+1. **Keep what you want (optional):** S3 → the bucket → `evidence/` (and `ml/`) → select → **Download**.
 2. **Empty the bucket:** S3 → select the bucket → **Empty** → type `permanently delete` → **Empty**. This also
    removes the previous versions. (A bucket must be empty before it can be deleted.)
 3. **Delete the stack:** CloudFormation → `gkes-lab-evidence` → **Delete**. This removes the bucket, the Jenkins

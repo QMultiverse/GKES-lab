@@ -26,3 +26,9 @@ boto3==1.45.8
 
 # Observability: the gRPC service's metrics and the build telemetry pushed to Pushgateway (observability/)
 prometheus_client==0.27.0
+
+# Machine learning on the lab's builds (python -m ml; stage 3, docs/design/stage-3-machine-learning.md)
+scipy==1.18.1
+scikit-learn==1.10.0
+joblib==1.6.0
+drain3==0.9.11

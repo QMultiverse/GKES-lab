@@ -54,9 +54,14 @@ public final class EventTransformer {
     public Document transform(String topic, int partition, long offset, String key, String value, Instant now)
             throws InvalidMessageException {
         ObjectNode doc = parse(value);
+        if (Mutants.on("c01-drop-department")) {
+            doc.remove("department");
+        }
 
         convertNumber(doc, "salary", false);
-        convertNumber(doc, "age", true);
+        if (!Mutants.on("c06-age-as-text")) {
+            convertNumber(doc, "age", true);
+        }
 
         String timestamp = TIMESTAMP.format(now.truncatedTo(ChronoUnit.MILLIS));
         if (!doc.hasNonNull("@timestamp")) {
@@ -66,12 +71,14 @@ public final class EventTransformer {
         doc.put("pipeline", PIPELINE);
 
         String eventType = EVENT_TYPES.get(topic);
-        if (eventType != null) {
+        if (eventType != null && !Mutants.on("c05-no-event-type")) {
             doc.put("event_type", eventType);
         }
         JsonNode salary = doc.get("salary");
         if (SALARY_TOPICS.contains(topic) && salary != null && salary.isNumber()) {
-            doc.put("salary_category", salary.asDouble() > HIGH_SALARY_ABOVE ? "high" : "standard");
+            boolean high = Mutants.on("c03-salary-boundary") ? salary.asDouble() >= HIGH_SALARY_ABOVE
+                    : salary.asDouble() > HIGH_SALARY_ABOVE;
+            doc.put("salary_category", high ? "high" : "standard");
         }
 
         doc.put("kafka_topic", topic);
@@ -82,7 +89,8 @@ public final class EventTransformer {
         }
 
         // One index per topic and day; the id makes a re-delivered message overwrite itself, not duplicate
-        String index = "kafka-messages-" + topic + "-" + INDEX_DATE.format(now);
+        String index = Mutants.on("c02-wrong-index") ? "kafka-messages-" + INDEX_DATE.format(now)
+                : "kafka-messages-" + topic + "-" + INDEX_DATE.format(now);
         String id = topic + "-" + partition + "-" + offset;
         return new Document(index, id, doc);
     }

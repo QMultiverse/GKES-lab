@@ -27,9 +27,11 @@ It is a Docker project of its own (`lab-observability`), like Jenkins, so it kee
 and stop the lab stack. `restart: unless-stopped` brings it back after a reboot of Docker Desktop.
 
 Grafana: http://127.0.0.1:3000, user `admin`, password `grafana_admin_password` from
-`%USERPROFILE%\.lab\secrets.json`. The password is set when Grafana first creates its database; to change it
-later, use Grafana's profile page (or `docker exec lab-grafana grafana cli admin reset-admin-password`), since
-editing the secrets file alone no longer changes it.
+`%USERPROFILE%\.lab\secrets.json`. **This lab sets it to `admin` by choice:** Grafana listens on 127.0.0.1 only,
+so only this PC can reach it (any program or person using this PC could sign in). `.\run.ps1 secrets` creates a
+random one; to change it, edit the secrets file and run
+`docker exec lab-grafana grafana cli admin reset-admin-password <new password>`, because Grafana keeps its
+password in its own database (the secrets file is used only when Grafana first creates it).
 
 ## What is collected
 
@@ -50,7 +52,7 @@ No metric carries message content, employee data or secrets as a label.
 | Service health (home) | targets up, Elasticsearch status; gRPC calls by method and status code, latency, calls in flight, events sent to Kafka; consumer throughput, bulk write time, JVM memory; documents and indexing rate |
 | Pipeline flow | messages per topic, consumer lag (exporter's and consumer's view), delivery time Kafka → indexed, dead letters by reason, dead-letter topic size |
 | Test trends | per Jenkins job: last build, tests by status, time per suite, delivery-time medians, slowest tests; link to the Robot report |
-| ML Insights | prepared for stage 3 (machine learning): anomaly score, flagged tests, duplicate candidates |
+| ML Insights | stage 3 (`ml/`): each build's verdict, anomaly score and p-value, changes, predicted run time per Pabot setting, flaky rates, likely cause; pushed by Jenkins' ML insights stage (`python -m ml share --push`) |
 
 The dashboards are code: `grafana/make_dashboards.py` writes `grafana/dashboards/*.json`. Change the script, run
 it, commit both; `observability check` fails when they differ. Changes made in Grafana's UI are not kept.

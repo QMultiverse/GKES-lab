@@ -228,6 +228,10 @@ services:
       ELASTICSEARCH_PASSWORD: ${ES_CONSUMER_PASSWORD:-}
       # Prometheus metrics on http://lab-kafka-consumer:9404/metrics, inside Docker only (0 turns them off)
       METRICS_PORT: "9404"
+      # Empty except during a mutation run (.\run.ps1 mutation): a deliberate bug, mutation/mutants.json
+      LAB_MUTANT: ${LAB_MUTANT:-}
+      # Empty except in the chaos benchmark (lab-chaos): e.g. consumer-slow:1000, chaos/__init__.py
+      LAB_FAULT: ${LAB_FAULT:-}
     volumes:
       - ./certs/ca.crt:/certs/ca.crt:ro
       - ./certs/kafka-consumer.pem:/certs/kafka-consumer.pem:ro

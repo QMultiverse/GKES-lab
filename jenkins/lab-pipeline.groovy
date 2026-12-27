@@ -19,6 +19,10 @@
 // side is evidence/; the bucket is set up by hand, infra/README.md). If S3 cannot take them the build is UNSTABLE.
 // The zip also holds the build's telemetry (telemetry/: tests, waits, build as data), for observability and ML.
 // The telemetry is also pushed to Pushgateway (observability/: Grafana's Test trends), with a warning if it is down.
+// lab-chaos (Jenkinsfile.chaos, stage 3): the same run with one fault switched on (FAULT parameter -> LAB_FAULT,
+// chaos/), never published to Xray, its evidence uploaded and its ML insights judged against lab-all's builds.
+// ML insights (ml/, stage 3): once the evidence is in S3, the job's dataset is brought up to date and this build is
+// scored; the headline joins the build description. Advisory: a problem is a warning, never a build result.
 //
 // The job's parameters are set in Jenkins (job → Configure → This project is parameterized), not here:
 // this script never calls properties(), because that would overwrite what is configured in Jenkins.
@@ -35,6 +39,7 @@
 def run(Map cfg) {
     List suites = cfg.suites
     boolean usesDocker = cfg.usesDocker
+    boolean chaos = cfg.chaos == true
 
     String environment = params.LAB_ENVIRONMENT?.trim()
     if (!environment) {
@@ -53,6 +58,15 @@ def run(Map cfg) {
         error "PARALLEL_TESTS is '${parallelTests}': use a whole number, 1 or more"
     }
     currentBuild.displayName = "#${currentBuild.number} ${environment}"
+    if (chaos) {
+        // FAULT (Choice parameter): <scenario>:<intensity>, e.g. es-pause:30 (python -m chaos list)
+        String fault = params.FAULT?.trim() ?: ''
+        if (!(fault ==~ /[a-z-]+:[0-9.]+/)) {
+            error "FAULT is '${fault}': choose a fault such as es-pause:30 (see chaos/__init__.py)"
+        }
+        buildEnv.add("LAB_FAULT=${fault}".toString())
+        currentBuild.displayName = "#${currentBuild.number} ${fault}"
+    }
     // One suite: its own report. Several: run.ps1 combine merges them into results/all.
     String report = suites.size() == 1 ? "results/${suites[0]}" : 'results/all'
 
@@ -114,6 +128,10 @@ def run(Map cfg) {
                     }
                 }
             }
+            if (chaos) {
+                // The fault ends with the tests (unpaused, CPUs back, memory let go), before the reports
+                powershell '.\\run.ps1 services-stop'
+            }
 
             // Pipeline steps such as fileExists cannot run inside findAll { }: plain loop
             List ran = []
@@ -152,7 +170,9 @@ def run(Map cfg) {
                 powershell(returnStdout: true, script: '.\\.venv\\Scripts\\python.exe -m evidence prefix').trim() : ''
             currentBuild.description = "${results}."
             stage('Publish to Xray') {
-                if (params.PUBLISH_TO_XRAY == false) {
+                if (chaos) {
+                    echo 'A chaos build: its failures are caused on purpose, so nothing is published to Xray'
+                } else if (params.PUBLISH_TO_XRAY == false) {
                     echo 'PUBLISH_TO_XRAY is off: nothing published'
                 } else {
                     // One upload: one suite's results, or all of them merged (run.ps1 combine, results/all)
@@ -164,15 +184,21 @@ def run(Map cfg) {
                         "environment ${env.LAB_ENVIRONMENT}."
                 }
             }
+            String uploaded = ''
             stage('Publish evidence') {
                 // Failed tests are evidence too: this runs whatever the results
-                String uploaded = uploadEvidence(published, evidencePrefix)
+                uploaded = uploadEvidence(published, evidencePrefix)
                 if (uploaded) {
                     currentBuild.description += " Evidence in S3: ${uploaded}"
                 }
-                if (missing) {
-                    error "No results from ${missing.join(', ')}: the suite did not run (see its Test stage log)"
-                }
+            }
+            stage('ML insights') {
+                // A chaos build is judged against lab-all's normal builds (ML_BASELINE_JOB to use another job)
+                mlInsights(published, uploaded, chaos ? (env.ML_BASELINE_JOB ?: 'lab-all') : '',
+                           !chaos && params.PUBLISH_TO_XRAY != false)
+            }
+            if (missing) {
+                error "No results from ${missing.join(', ')}: the suite did not run (see its Test stage log)"
             }
         } finally {
             stage('Cleanup') {
@@ -371,6 +397,202 @@ def uploadEvidence(String suite, String prefix) {
         }
     }
     return uploaded
+}
+
+// ML insights for this build (docs/design/stage-3-machine-learning.md): updates the job's dataset below ml/ in the
+// evidence bucket with the builds whose evidence arrived since, scores this build, keeps the insights in S3 and
+// archives them (JSON and an HTML page), pushes them to Grafana (ML Insights) and, when the build has a Test
+// Execution, adds them to it as the "ML insights" comment. Needs this build's evidence in S3. Advisory: any
+// problem is a warning and the build carries on.
+def mlInsights(String suite, String uploaded, String baselineJob, boolean toXray) {
+    if (!uploaded) {
+        echo 'No evidence in S3 for this build: no ML insights'
+        return
+    }
+    // (a return inside a closure only leaves the closure: so the status is kept and checked outside it)
+    int rc = 1
+    withEnv(["LAB_SUITE=${suite}", "ML_BASELINE=${baselineJob}"]) {
+        withCredentials([usernamePassword(credentialsId: 'aws-evidence',
+                                          usernameVariable: 'AWS_ACCESS_KEY_ID',
+                                          passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+            rc = powershell(returnStatus: true, script: '''
+                $mlArgs = @('insights', $env:LAB_SUITE, '--history', 's3', '--save',
+                            '--json', "results\\$env:LAB_SUITE\\ml-insights.json")
+                # Windows PowerShell drops empty arguments, so pass --baseline-job only when set
+                if ($env:ML_BASELINE) { $mlArgs += @('--baseline-job', $env:ML_BASELINE) }
+                & .\\.venv\\Scripts\\python.exe -u -m ml @mlArgs
+                exit $LASTEXITCODE
+            ''')
+        }
+    }
+    if (rc != 0) {
+        echo 'WARNING: no ML insights for this build (the reason is above); the build carries on'
+        return
+    }
+    withEnv(["LAB_SUITE=${suite}"]) {
+        // the HTML page for the build, and the gauges for Grafana (a warning if Pushgateway is down)
+        powershell(returnStatus: true, script: '''
+            & .\\.venv\\Scripts\\python.exe -u -m ml share "results\\$env:LAB_SUITE\\ml-insights.json" `
+                --html "results\\$env:LAB_SUITE\\ml-insights.html" --push
+        ''')
+    }
+    archiveArtifacts artifacts: "results/${suite}/ml-insights.json,results/${suite}/ml-insights.html",
+                     allowEmptyArchive: true
+    if (toXray && fileExists("results/${suite}/xray-result.json")) {
+        withEnv(["LAB_SUITE=${suite}"]) {
+            withCredentials([usernamePassword(credentialsId: 'jira-api',
+                                              usernameVariable: 'JIRA_USER',
+                                              passwordVariable: 'JIRA_API_TOKEN')]) {
+                int added = powershell(returnStatus: true, script: '''
+                    & .\\.venv\\Scripts\\python.exe -u -m xray_publisher ml-insights `
+                        --insights "results\\$env:LAB_SUITE\\ml-insights.json" `
+                        --result-file "results\\$env:LAB_SUITE\\xray-result.json"
+                    exit $LASTEXITCODE
+                ''')
+                if (added != 0) {
+                    echo 'WARNING: ML insights not added to the Test Execution (the reason is above)'
+                }
+            }
+        }
+    }
+    try {
+        String headline = withEnv(["LAB_SUITE=${suite}"]) {
+            powershell(returnStdout: true, script: '''
+                & .\\.venv\\Scripts\\python.exe -m ml headline "results\\$env:LAB_SUITE\\ml-insights.json"
+            ''').trim()
+        }
+        if (headline) {
+            currentBuild.description += " ${headline}."
+        }
+    } catch (hudson.AbortException e) {  // a failed step; an aborted build still stops
+        echo "WARNING: ML headline not added to the build description (${e.message})"
+    }
+}
+
+// The lab-mutation job (Jenkinsfile.mutation, stage 3 phase 3d): every suite once with no mutant, then once per
+// mutant (run.ps1 mutation), the kill matrix archived and, with EVIDENCE_BUCKET set, kept in S3 below ml/mutation/.
+// Parameters (set in Jenkins): MUTANTS (default all, or ids separated by commas), PARALLEL_TESTS (default 4),
+// STOP_DOCKER (default on). Never publishes to Xray. Runs that lose their results make the build UNSTABLE.
+// lab-ml-train (Jenkinsfile.ml-train, stage 3): the full evaluation over the ML history in S3 (lab-all's normal
+// builds, lab-chaos's labelled ones, lab-mutation's latest kill matrix), the results document, the model cards
+// and the review list. No Docker, no tests, nothing to Xray. Advisory: it scores the models, it changes nothing.
+def mlTrain() {
+    currentBuild.displayName = "#${currentBuild.number}"
+    if (!env.EVIDENCE_BUCKET?.trim()) {
+        error 'EVIDENCE_BUCKET is not set: lab-ml-train reads the ML history from the evidence bucket'
+    }
+    withEnv(["ML_CHAOS_JOB=${env.ML_CHAOS_JOB ?: 'lab-chaos'}", "ML_BASELINE_JOB=${env.ML_BASELINE_JOB ?: 'lab-all'}"]) {
+        stage('Setup') {
+            powershell '''
+                Remove-Item -Recurse -Force results\\ml -ErrorAction SilentlyContinue
+                New-Item -ItemType Directory -Force results\\ml | Out-Null
+                if (-not (Test-Path .venv\\Scripts\\python.exe)) { py -3.13 -m venv .venv }
+                & .\\.venv\\Scripts\\python.exe -m pip install -r requirements.txt --quiet
+                exit $LASTEXITCODE
+            '''
+        }
+        withCredentials([usernamePassword(credentialsId: 'aws-evidence',
+                                          usernameVariable: 'AWS_ACCESS_KEY_ID',
+                                          passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+            stage('Evaluate') {
+                powershell '''
+                    & .\\.venv\\Scripts\\python.exe -u -m ml evaluate --history s3 --job $env:ML_CHAOS_JOB `
+                        --baseline s3 --mutation s3 --out results\\ml\\evaluation.md `
+                        --json results\\ml\\evaluation.json --save
+                    exit $LASTEXITCODE
+                '''
+            }
+            stage('Review list') {
+                int rc = powershell(returnStatus: true, script: '''
+                    & .\\.venv\\Scripts\\python.exe -u -m ml review --history s3 --job $env:ML_BASELINE_JOB `
+                        --mutation s3 --csv results\\ml\\review-list.csv
+                    exit $LASTEXITCODE
+                ''')
+                if (rc != 0) {
+                    echo 'WARNING: no review list (the reason is above)'
+                }
+            }
+        }
+        archiveArtifacts artifacts: 'results/ml/**', allowEmptyArchive: true
+        currentBuild.description = powershell(returnStdout: true, script: '''
+            $e = "results\\ml\\evaluation.json"
+            if (Test-Path $e) {
+                $r = Get-Content $e -Raw | ConvertFrom-Json
+                "Evaluated on $($r.data.builds) builds; results: evaluation.md"
+            } else { "No evaluation (see the Evaluate log)" }
+        ''').trim()
+    }
+}
+
+def mutation() {
+    currentBuild.displayName = "#${currentBuild.number}"
+    String which = params.MUTANTS?.trim() ?: 'all'
+    if (!(which ==~ /all|[a-z0-9-]+(,[a-z0-9-]+)*/)) {
+        error "MUTANTS is '${which}': use all, or mutant ids from mutation/mutants.json separated by commas"
+    }
+    String parallelTests = (params.PARALLEL_TESTS ?: '4').toString().trim()
+    if (!(parallelTests ==~ /[1-9][0-9]*/)) {
+        error "PARALLEL_TESTS is '${parallelTests}': use a whole number, 1 or more"
+    }
+    withEnv(["LAB_MUTANTS=${which}", "LAB_PARALLEL=${parallelTests}"]) { withLabSecrets {
+        try {
+            stage('Setup') {
+                powershell '''
+                    foreach ($s in 'grpc', 'es', 'kafka', 'e2e', 'all', 'mutation') {
+                        Remove-Item -Recurse -Force "results\\$s" -ErrorAction SilentlyContinue
+                    }
+                    Remove-Item -Recurse -Force certs -ErrorAction SilentlyContinue
+                    .\\run.ps1 setup
+                '''
+            }
+            stage('Build: consumer') {
+                try {
+                    powershell 'mvn -B -f kafka-pipeline\\consumer-java\\pom.xml clean package'
+                } finally {
+                    junit testResults: 'kafka-pipeline/consumer-java/target/surefire-reports/*.xml',
+                          allowEmptyResults: true
+                }
+            }
+            stage('Mutation runs') {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE', message: 'Some mutation runs gave no results') {
+                    powershell '.\\run.ps1 mutation $env:LAB_MUTANTS --parallel $env:LAB_PARALLEL; exit $LASTEXITCODE'
+                }
+                archiveArtifacts artifacts: 'results/mutation/**', allowEmptyArchive: true
+                currentBuild.description = powershell(returnStdout: true, script: '''
+                    $k = "results\\mutation\\kill-matrix.json"
+                    if (Test-Path $k) {
+                        $m = Get-Content $k -Raw | ConvertFrom-Json
+                        "Mutation score: $(@($m.killed).Count) of $(@($m.mutants).Count) mutants killed; " +
+                            "$(@($m.survivors).Count) survived"
+                    } else { "No kill matrix (see the Mutation runs log)" }
+                ''').trim()
+            }
+            stage('Keep in S3') {
+                if (!env.EVIDENCE_BUCKET?.trim()) {
+                    echo 'EVIDENCE_BUCKET is not set: the kill matrix is only archived with the build'
+                } else {
+                    withCredentials([usernamePassword(credentialsId: 'aws-evidence',
+                                                      usernameVariable: 'AWS_ACCESS_KEY_ID',
+                                                      passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+                        int rc = powershell(returnStatus: true, script:
+                            '& .\\.venv\\Scripts\\python.exe -u -m ml mutation --results results\\mutation --save | Out-Null; exit $LASTEXITCODE')
+                        if (rc != 0) {
+                            echo 'WARNING: the kill matrix was not kept in S3 (the reason is above); it is archived with the build'
+                        }
+                    }
+                }
+            }
+        } finally {
+            stage('Cleanup') {
+                powershell '.\\run.ps1 services-stop'
+                if (params.STOP_DOCKER != false) {
+                    powershell '.\\run.ps1 down'
+                } else {
+                    echo 'STOP_DOCKER is off: Docker containers left running'
+                }
+            }
+        }
+    } }
 }
 
 // The lab-healthcheck job (Jenkinsfile.healthcheck): runs the healthcheck tests of grpc, es and kafka and archives

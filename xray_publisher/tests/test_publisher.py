@@ -545,5 +545,76 @@ class RetryTests(unittest.TestCase):
                 XrayClient("id", "secret", base_url="https://xray.test")
 
 
+
+class MlInsightsTest(unittest.TestCase):
+    """The "ML insights" comment on a build's Test Execution (stage 3): Jenkins only, or a dry run."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        (self.dir / "all").mkdir()
+        self.insights = self.dir / "all" / "ml-insights.json"
+        self.insights.write_text(json.dumps(INSIGHT), encoding="utf-8")
+        self.result = self.dir / "xray-result.json"
+        self.result.write_text(json.dumps({"testExecution": "SCRUM-999"}), encoding="utf-8")
+
+    def run_cli(self, *extra, env=None):
+        args = ["ml-insights", "--insights", str(self.insights), "--result-file", str(self.result), *extra]
+        with mock.patch.dict(os.environ, env or {}, clear=False):
+            if not env:
+                os.environ.pop("BUILD_URL", None)
+            return cli.main(args)
+
+    def test_local_runs_refuse_and_dry_runs_send_nothing(self):
+        with mock.patch.object(cli, "jira_from_environment") as jira, mock.patch("sys.stderr"):
+            self.assertEqual(self.run_cli(), 1)
+            preview = self.dir / "preview.json"
+            self.assertEqual(self.run_cli("--dry-run", str(preview)), 0)
+        jira.assert_not_called()
+        sent = json.loads(preview.read_text(encoding="utf-8"))
+        self.assertEqual(sent["issue"], "SCRUM-999")
+        self.assertEqual(sent["body"]["content"][0]["content"][0]["text"], "ML insights")
+
+    def test_jenkins_adds_the_comment(self):
+        jira = mock.Mock(base_url="https://site.test")
+        with mock.patch.object(cli, "jira_from_environment", return_value=jira):
+            self.assertEqual(self.run_cli(env={"BUILD_URL": "http://127.0.0.1:8090/job/lab-all/9/"}), 0)
+        key, body = jira.comment.call_args.args
+        self.assertEqual(key, "SCRUM-999")
+        self.assertIn("lab-all/9/artifact/results/all/ml-insights.html", json.dumps(body))
+
+    def test_no_test_execution_no_comment(self):
+        self.result.write_text(json.dumps({"testExecution": None}), encoding="utf-8")
+        with mock.patch.object(cli, "jira_from_environment") as jira:
+            self.assertEqual(self.run_cli(env={"BUILD_URL": "http://jenkins/job/x/1/"}), 0)
+        jira.assert_not_called()
+
+    def test_jira_comment_request(self):
+        from xray_publisher.jira_client import JiraClient, JiraError
+        response = mock.Mock(status_code=201)
+        response.json.return_value = {"id": "10001"}
+        with mock.patch("xray_publisher.jira_client.requests.post", return_value=response) as post:
+            self.assertEqual(JiraClient("https://site.test", "u", "t").comment("SCRUM-1", {"type": "doc"}), "10001")
+        self.assertEqual(post.call_args.args[0], "https://site.test/rest/api/3/issue/SCRUM-1/comment")
+        self.assertEqual(post.call_args.kwargs["json"], {"body": {"type": "doc"}})
+        response.status_code = 401
+        with mock.patch("xray_publisher.jira_client.requests.post", return_value=response):
+            with self.assertRaises(JiraError):
+                JiraClient("https://site.test", "u", "t").comment("SCRUM-1", {})
+
+
+INSIGHT = {
+    "schema": 1, "advisory": True, "job": "lab-all", "build": "9", "commit": "abcdef1234567", "judged_as": None,
+    "generated": "2026-12-26T10:00:00Z", "switched_on": {"fault_injection": None, "mutant": None}, "label": None,
+    "health": {"status": "normal", "comparable_builds": 6, "text": "normal (compared with 6 builds)", "flags": [],
+               "tests": [], "reasons": []},
+    "forest": {}, "root_cause": None, "changes": {"changes": []}, "run_time": None, "triage": None,
+    "flaky": {"builds": 6, "tests": []},
+    "gaps": {s: {"text": []} for s in ("grpc", "dead_letters", "kafka", "traceability")},
+    "lineage": {"dataset": {"snapshot": "0" * 64, "builds": 6}, "models": [{"name": "build-health", "version": "1"}],
+                "code_commit": "abcdef1"},
+}
+
+
 if __name__ == "__main__":
     unittest.main()

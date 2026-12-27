@@ -1,5 +1,6 @@
 """
-Jira Cloud REST, only to attach the run's Robot reports to its Test Execution issue. The Xray API key cannot
+Jira Cloud REST, only to attach the run's Robot reports to its Test Execution issue, and to add the build's
+"ML insights" section to it as a comment (stage 3). The Xray API key cannot
 attach files to Jira issues, so this uses a Jira API token: JIRA_USER (the Jira login email) and
 JIRA_API_TOKEN, from the Jenkins credential jira-api, on the site JIRA_BASE_URL (a Jenkins global variable,
 e.g. https://<your-site>.atlassian.net). Xray's answers do not name the site, so it must be configured.
@@ -64,3 +65,19 @@ class JiraClient:
         if response.status_code != 200:
             raise JiraError(f"Attaching to {issue_key} failed (HTTP {response.status_code}): {response.text[:500]}")
         return [a.get("filename") for a in response.json()]
+
+    def comment(self, issue_key, body):
+        """Add a comment (Atlassian document format) to an issue. Returns the comment's id."""
+        try:
+            response = requests.post(f"{self.base_url}/rest/api/3/issue/{issue_key}/comment", auth=self.auth,
+                                     json={"body": body}, timeout=self.timeout,
+                                     headers={"Accept": "application/json"})
+        except (requests.ConnectionError, requests.Timeout) as error:
+            raise JiraError(f"Jira is unavailable ({type(error).__name__}) for commenting on {issue_key}: not "
+                            "repeated automatically, as the comment could be added twice.") from error
+        if response.status_code == 401:
+            raise JiraError("Jira rejected the credentials (HTTP 401): check the jira-api credential's email "
+                            "and API token, and that the token has not expired.")
+        if response.status_code != 201:
+            raise JiraError(f"Commenting on {issue_key} failed (HTTP {response.status_code}): {response.text[:500]}")
+        return response.json().get("id")

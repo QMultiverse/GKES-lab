@@ -9,12 +9,15 @@ Command line for the Robot Framework -> Xray publisher.
   python -m xray_publisher check
   python -m xray_publisher tags --suite grpc
   python -m xray_publisher create --suite kafka --output results/xray-create/kafka/output.xml
+  python -m xray_publisher ml-insights --insights results/all/ml-insights.json --result-file results/all/xray-result.json
 
 publish uploads only from a Jenkins build (BUILD_URL is set): runs on developer machines never upload.
 Use --dry-run locally to see what would be sent. check only reads from Xray (credentials and project).
 tags reads the tests' keys from Xray and adds them as tags in the suite's .robot file (review, then commit).
 create is the one local command that writes to Xray: it creates a suite's missing tests (definitions only,
 never results) from a Robot dry run, adds them to the suite's Test Set and tags them; it asks first.
+ml-insights (stage 3) adds the build's "ML insights" section to its Test Execution as a comment, from Jenkins
+only (--dry-run FILE locally): the verdict, likely cause, flagged tests and model versions; advisory only.
 """
 
 import argparse
@@ -79,6 +82,14 @@ def main(argv=None):
     new.add_argument("--project", default=os.environ.get("XRAY_PROJECT_KEY"), help="Jira project key")
     new.add_argument("--yes", action="store_true", help="do not ask before creating")
 
+    ml = sub.add_parser("ml-insights", help="add the build's ML insights to its Test Execution (Jenkins only, "
+                                            "or --dry-run)")
+    ml.add_argument("--insights", required=True, type=Path, help="the insights file (python -m ml insights --json)")
+    ml.add_argument("--result-file", required=True, type=Path, help="the publish step's result file (its Test "
+                                                                       "Execution key)")
+    ml.add_argument("--project", default=os.environ.get("XRAY_PROJECT_KEY"), help="Jira project key")
+    ml.add_argument("--dry-run", type=Path, metavar="FILE", help="write the comment to FILE; send nothing")
+
     args = parser.parse_args(argv)
     if args.command == "publish":
         if args.suite == "all":
@@ -90,10 +101,11 @@ def main(argv=None):
             args.test_set = args.test_set or default_set
         if not args.output or not args.test_set:
             parser.error("give --suite, or both --output and --test-set")
-    if not args.project:
+    if not args.project and args.command != "ml-insights":
         parser.error("--project (or XRAY_PROJECT_KEY) is required")
     try:
-        return {"publish": publish, "check": check, "tags": tags, "create": create}[args.command](args)
+        return {"publish": publish, "check": check, "tags": tags, "create": create,
+                "ml-insights": ml_insights}[args.command](args)
     except (XrayError, JiraError, ValueError, FileNotFoundError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
@@ -175,6 +187,30 @@ def tags(args):
             print(f"  {name}")
     if keys:
         print(f"Added {len(keys)} key tags to {robot_file}: review with git diff, then commit.")
+    return 0
+
+
+def ml_insights(args):
+    """The "ML insights" section of the build's Test Execution, as a Jira comment (stage 3, advisory)."""
+    from ml import share
+    insight = json.loads(args.insights.read_text(encoding="utf-8"))
+    insight.setdefault("suite", args.insights.parent.name)
+    result = json.loads(args.result_file.read_text(encoding="utf-8"))
+    key = result.get("testExecution")
+    if not key:
+        print("No Test Execution for this build: no ML insights added to Xray")
+        return 0
+    body = share.xray(insight, os.environ.get("BUILD_URL"))
+    if args.dry_run:
+        args.dry_run.parent.mkdir(parents=True, exist_ok=True)
+        args.dry_run.write_text(json.dumps({"issue": key, "body": body}, indent=2), encoding="utf-8")
+        print(f"Dry run: the ML insights comment for {key} -> {args.dry_run}. Nothing sent.")
+        return 0
+    if not os.environ.get("BUILD_URL"):
+        raise ValueError("Refusing to comment: only Jenkins writes to Xray (BUILD_URL is not set). Use --dry-run FILE.")
+    jira = jira_from_environment()
+    jira.comment(key, body)
+    print(f"ML insights added to {key}: {jira.base_url}/browse/{key}")
     return 0
 
 

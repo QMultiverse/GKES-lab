@@ -20,6 +20,14 @@ public final class App {
 
         ObjectMapper json = new ObjectMapper();
         log.info("Starting with {}", settings);  // Settings.toString hides the password
+        if (Faults.bulkDelayMs() > 0) {
+            log.warn("Fault switched on (LAB_FAULT): {} ms before each bulk write, for the chaos benchmark only",
+                    Faults.bulkDelayMs());
+        }
+        if (Mutants.active() != null) {
+            log.warn("Mutant {} is switched on (LAB_MUTANT): this consumer has a deliberate bug, for a mutation "
+                    + "run only", Mutants.active());
+        }
         ElasticsearchBulkWriter writer = ElasticsearchBulkWriter.from(settings, json);
         for (int status = writer.probe(); status != 200; status = writer.probe()) {
             if (status == 401 || status == 403) {

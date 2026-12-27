@@ -222,18 +222,52 @@ TEST_TRENDS = dashboard(
     links=[{"type": "link", "title": "Robot report of the job's last build",
             "url": "http://127.0.0.1:8090/job/${job}/lastBuild/robot/", "targetBlank": True}])
 
+ML = 'job="$job", source="ml"'
+VERDICT_MAPPING = [{"type": "value", "options": {"0": {"text": "normal", "color": "green"},
+                                                "1": {"text": "unusual", "color": "orange"}}}]
 ML_INSIGHTS = dashboard(
     "lab-ml-insights", "ML Insights",
-    "Machine learning on the lab's telemetry (stage 3): unusual builds, flagged tests, duplicate candidates.",
+    "Machine learning on the lab's own builds (stage 3, ml/): build health, changes, flaky tests, run time, triage.",
     [
         text("About this dashboard",
-             "Filled in **stage 3** (machine learning): each build's anomaly score from an unsupervised model "
-             "(Isolation Forest) trained on the telemetry in the S3 evidence, the tests it flags and why, and "
-             "duplicate-test candidates for review. Until then the panels below show no data.", h=4),
-        timeseries("Anomaly score, per build", [target('lab_ml_anomaly_score{job="$job"}', "score")], w=12,
-                   step=True),
-        table("Tests flagged in the last build", [target('lab_ml_flagged_test{job="$job"}', table=True)], w=12),
-        table("Duplicate-test candidates", [target("lab_ml_duplicate_candidate", table=True)], w=24),
+             "Each build's **ML insights** (stage 3, `ml/README.md`), pushed by the Jenkins stage *ML insights* "
+             "(`python -m ml share --push`). Advisory only: nothing here changes a build's result. The figures "
+             "are the job's last build; Prometheus keeps them over time, so each build is a step. The review "
+             "list and the full evaluation are in the lab-ml-train job.", h=3),
+        stat("Last build judged", [target(f'lab_ml_build_info{{{ML}}}', "#{{build}} {{commit}}: {{verdict}}",
+                                          instant=True)], w=6,
+             description="The build these figures belong to and the verdict (collecting, normal or unusual)"),
+        stat("Build statistics", [target(f'lab_ml_health_unusual{{{ML}}}', "health", instant=True)], w=3,
+             mappings=VERDICT_MAPPING,
+             thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 1}],
+             description="UC1: robust z on every figure, against the comparable builds"),
+        stat("Changes over time", [target(f'lab_ml_changepoints{{{ML}}}', "changes", instant=True)], w=3,
+             description="UC2: series with a change point (Bayesian online change-point detection)"),
+        stat("Tests outside their range", [target(f'lab_ml_runtime_outside{{{ML}}}', "tests", instant=True)], w=4,
+             thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 1}],
+             description="UC7: tests whose time fell outside their 80% predicted range"),
+        stat("New log templates", [target(f'lab_ml_new_log_templates{{{ML}}}', "templates", instant=True)], w=4,
+             thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 1}],
+             description="UC8: service log templates (Drain) never seen in the comparable builds"),
+        stat("Failures seen before", [target(f'lab_ml_triage_seen_before{{{ML}}}', "{{seen}}", instant=True)],
+             w=4, description="UC8: the build's failures like earlier ones (yes) and new ones (no)"),
+        timeseries("Anomaly score (Isolation Forest), per build",
+                   [target(f'lab_ml_anomaly_score{{{ML}}}', "score"),
+                    target(f'lab_ml_anomaly_p_value{{{ML}}}', "p-value", ref="B")], w=12, step=True,
+                   description="UC1 layers 2 and 3: from 20 comparable builds; a p-value at or below 0.05 is an alarm"),
+        timeseries("Predicted build time per Pabot setting",
+                   [target(f'lab_ml_runtime_seconds{{{ML}, which="median"}}', "{{processes}} processes")],
+                   unit="s", w=12, step=True,
+                   description="UC7: each suite simulated on 1, 2, 4 and 8 processes; the build is its slowest suite"),
+        table("Flaky tests (posterior failure rate)", [target(f'lab_ml_flaky_rate{{{ML}}}', table=True)], w=12,
+              rename={"Value": "failure rate"}, hide=("job", "source"),
+              description="UC4: Beta-Binomial over the normal builds; tests of note only"),
+        table("Tests flagged in the last build", [target(f'lab_ml_flagged_test{{{ML}}}', table=True)], w=12,
+              rename={"Value": "robust z"}, hide=("job", "source"),
+              description="UC1: the test times furthest from usual"),
+        table("Likely cause (unusual builds)", [target(f'lab_ml_root_cause{{{ML}}}', table=True)], w=24, h=6,
+              rename={"Value": "PageRank score"}, hide=("job", "source"),
+              description="UC3: personalised PageRank over the dependency graph"),
     ],
     variables=[JOB_VARIABLE], time_from="now-30d")
 

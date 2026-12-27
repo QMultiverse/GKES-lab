@@ -6,7 +6,10 @@ sensible values, and test counts that agree with the build's totals. A document 
 import os
 import re
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+# 1: stage 1 and 2. 2 adds build.fault_injection, build.mutant and build.host (stage 3), and optionally
+# build.log_templates; older documents, e.g. in the evidence bucket, stay readable
+SUPPORTED_VERSIONS = (1, 2)
 STATUSES = {"PASS", "FAIL", "SKIP"}
 
 NUMBER = (int, float)
@@ -19,6 +22,7 @@ BUILD_FIELDS = {
     "suite_elapsed": (dict,), "parallel_tests": (int, type(None)), "xray_test_execution": OPTIONAL_TEXT,
     "robot_version": TEXT, "service_metrics": (dict, type(None)),
 }
+BUILD_FIELDS_V2 = {"fault_injection": OPTIONAL_TEXT, "mutant": OPTIONAL_TEXT, "host": (dict, type(None))}
 TEST_FIELDS = {
     "suite": TEXT, "test_id": TEXT, "test_name": TEXT, "xray_key": OPTIONAL_TEXT, "tags": (list,),
     "status": TEXT, "started": TEXT, "elapsed_s": NUMBER, "failure": OPTIONAL_TEXT,
@@ -54,8 +58,9 @@ def problems(doc):
     if not isinstance(doc, dict):
         return ["the document is not an object"]
     found = []
-    if doc.get("schema_version") != SCHEMA_VERSION:
-        found.append(f"schema_version is {doc.get('schema_version')!r}, expected {SCHEMA_VERSION}")
+    version = doc.get("schema_version")
+    if version not in SUPPORTED_VERSIONS:
+        found.append(f"schema_version is {version!r}, expected one of {SUPPORTED_VERSIONS}")
     source = doc.get("source")
     if not (isinstance(source, dict) and isinstance(source.get("output_xml"), str)
             and re.fullmatch(r"[0-9a-f]{64}", str(source.get("sha256")))):
@@ -64,8 +69,12 @@ def problems(doc):
     if not isinstance(build, dict):
         return found + ["build is missing"]
     found += _fields(build, BUILD_FIELDS, "build")
-    from telemetry import snapshot  # its own rules: known keys, numbers zero or more, reasons with counts
+    from telemetry import host, logs, snapshot  # their own rules: known keys, numbers zero or more, reasons with counts
     found += snapshot.problems(build.get("service_metrics"))
+    if version == 2:
+        found += _fields(build, BUILD_FIELDS_V2, "build")
+        found += host.problems(build.get("host"))
+        found += logs.problems(build.get("log_templates"))  # optional: present when the run saved its logs
     key = xray_key_pattern()
     for name, spec in (("tests", TEST_FIELDS), ("waits", WAIT_FIELDS)):
         records = doc.get(name)

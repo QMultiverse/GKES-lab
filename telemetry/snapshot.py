@@ -12,6 +12,8 @@ build.service_metrics. Prometheus keeps 30 days; the evidence keeps each build's
     end_to_end_p95_s   95th percentile from Kafka timestamp to indexed
     es_status          Elasticsearch's last reported status (green, yellow, red)
     targets_down       lab targets Prometheus knew but never reached during the run
+    grpc_by_method     gRPC calls by method and status code, e.g. {"GetEmployee": {"OK": 9, "NOT_FOUND": 2}}
+                       (stage 3: which RPCs and codes the tests reach; absent from older snapshots)
 
 A value is null when no service reported it (a gRPC-only run has no consumer figures). The whole snapshot is
 null when Prometheus cannot be reached: the observability stack is optional, so that is a note, not a warning.
@@ -34,6 +36,7 @@ LAB_TARGETS = 'job=~"grpc-server|kafka-consumer|kafka-exporter|es-exporter"'
 NUMBERS = ("window_s", "grpc_calls", "grpc_errors", "grpc_p95_s", "consumer_records", "consumer_indexed",
            "consumer_lag_max", "bulk_p95_s", "end_to_end_p95_s")
 KEYS = NUMBERS + ("dead_letters", "es_status", "targets_down")
+OPTIONAL_KEYS = ("grpc_by_method",)
 ES_COLOURS = ("green", "yellow", "red")
 
 
@@ -78,6 +81,23 @@ def counted_by(series, label):
     for labels, values in series:
         groups.setdefault(labels.get(label, "unknown"), []).append((labels, values))
     return {key: counted(rows) for key, rows in groups.items()}
+
+
+def counted_by_two(series, first, second):
+    """{first label value: {second label value: count}}, only counts above 0."""
+    nested = {}
+    for key, rows in _groups(series, first).items():
+        counts = {k: round(v) for k, v in counted_by(rows, second).items() if round(v) > 0}
+        if counts:
+            nested[key] = counts
+    return nested
+
+
+def _groups(series, label):
+    groups = {}
+    for labels, values in series:
+        groups.setdefault(labels.get(label, "unknown"), []).append((labels, values))
+    return groups
 
 
 def _number(rows, digits=3):
@@ -138,6 +158,7 @@ def take(started, now=None, ask=query):
             "es_status": next((c for c in ES_COLOURS if colours.get(c) == 1), None),
             "targets_down": sorted({m.get("job", "?") for m, _ in
                                     q(f"max by (job) (max_over_time(up{{{LAB_TARGETS}}}{r})) == 0")}),
+            "grpc_by_method": counted_by_two(q(f"grpc_server_handled_total{r}"), "grpc_method", "grpc_code"),
         }
     except Unreachable as error:
         return None, str(error)
@@ -151,7 +172,14 @@ def problems(metrics):
     if not isinstance(metrics, dict):
         return ["build: service_metrics is not an object"]
     found = [f"build: service_metrics.{k} is missing" for k in KEYS if k not in metrics]
-    found += [f"build: service_metrics.{k} is not a known key" for k in metrics if k not in KEYS]
+    found += [f"build: service_metrics.{k} is not a known key" for k in metrics
+              if k not in KEYS and k not in OPTIONAL_KEYS]
+    by_method = metrics.get("grpc_by_method", {})
+    if not (isinstance(by_method, dict) and all(
+            isinstance(m, str) and isinstance(codes, dict) and all(
+                isinstance(c, str) and isinstance(n, int) and not isinstance(n, bool) and n >= 0
+                for c, n in codes.items()) for m, codes in by_method.items())):
+        found.append("build: service_metrics.grpc_by_method must map methods to codes to counts")
     for k in NUMBERS:
         v = metrics.get(k)
         if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0):

@@ -1,0 +1,23 @@
+{
+  "about": "Hand-written mutants for the lab's own code (stage 3 phase 3d, docs/design/stage-3-machine-learning.md section 10). Each is a small, deliberate bug, off unless LAB_MUTANT names it exactly; only one at a time. lab-mutation runs the suites once per mutant: a test that passes normally and fails under a mutant kills it. Never set LAB_MUTANT outside a mutation run.",
+  "mutants": [
+    {"id": "g01-search-ignores-department", "component": "grpc", "description": "SearchByDepartment returns every employee, not just the department's"},
+    {"id": "g02-get-missing-internal", "component": "grpc", "description": "GetEmployee for a missing id answers INTERNAL instead of NOT_FOUND"},
+    {"id": "g03-get-off-by-one", "component": "grpc", "description": "GetEmployee returns the next employee (id + 1) when there is one"},
+    {"id": "g04-create-reuses-id", "component": "grpc", "description": "CreateEmployee never moves next_id on: every new employee gets the same id"},
+    {"id": "g05-create-drops-email", "component": "grpc", "description": "CreateEmployee stores an empty email"},
+    {"id": "g06-update-ignores-salary", "component": "grpc", "description": "UpdateEmployee changes everything but the salary"},
+    {"id": "g07-delete-keeps-employee", "component": "grpc", "description": "DeleteEmployee says it deleted, but the employee stays"},
+    {"id": "g08-delete-missing-succeeds", "component": "grpc", "description": "DeleteEmployee of a missing id reports success"},
+    {"id": "g09-count-off-by-one", "component": "grpc", "description": "GetAllEmployees and SearchByDepartment report total_count one less than they return"},
+    {"id": "g10-stream-skips-first", "component": "grpc", "description": "StreamEmployees leaves out the first employee"},
+    {"id": "g11-no-update-event", "component": "grpc", "description": "UpdateEmployee publishes no Kafka event"},
+    {"id": "g12-create-event-type", "component": "grpc", "description": "CreateEmployee publishes its event as employee_added, not employee_created"},
+    {"id": "c01-drop-department", "component": "consumer", "description": "the consumer drops the department field before indexing"},
+    {"id": "c02-wrong-index", "component": "consumer", "description": "the consumer leaves the topic out of the index name"},
+    {"id": "c03-salary-boundary", "component": "consumer", "description": "salary_category is high from 70000 itself (>= instead of >)"},
+    {"id": "c04-no-expiry-check", "component": "consumer", "description": "the consumer accepts signed messages of any age (no replay check)"},
+    {"id": "c05-no-event-type", "component": "consumer", "description": "the consumer does not set event_type from the topic"},
+    {"id": "c06-age-as-text", "component": "consumer", "description": "the consumer leaves age as sent (text), not a number"}
+  ]
+}

@@ -186,6 +186,9 @@ public final class KafkaToElasticsearch implements Runnable {
             return true;
         }
         long started = System.nanoTime();
+        if (Faults.bulkDelayMs() > 0) {
+            Thread.sleep(Faults.bulkDelayMs());  // chaos benchmark only: LAB_FAULT=consumer-slow:<ms>
+        }
         ElasticsearchBulkWriter.Outcome outcome = writer.write(documents);
         Duration took = Duration.ofNanos(System.nanoTime() - started);
         if (outcome.retry()) {

@@ -1,0 +1,11 @@
+// Jenkins pipeline: the lab-mutation job (stage 3 phase 3d). Runs every suite once with no mutant, then once per
+// deliberate bug in mutation/mutants.json (LAB_MUTANT), and turns the results into the kill matrix: which tests
+// catch which bug (docs/design/stage-3-machine-learning.md sections 10 and 11). About an hour. Nothing is
+// published to Xray: the failures here are the point. The stages are in jenkins/lab-pipeline.groovy; job setup is
+// in jenkins/README.md.
+
+node('lab-windows') {
+    checkout scm
+    def lab = load 'jenkins/lab-pipeline.groovy'
+    lab.mutation()
+}
