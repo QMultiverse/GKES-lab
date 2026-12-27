@@ -207,7 +207,8 @@ replace the copied ones:
 - String **`MUTANTS`**, default `all` (or mutant ids separated by commas)
 - Choice **`PARALLEL_TESTS`**: `4` first, so the runs match lab-all's
 - Boolean **`STOP_DOCKER`**, ticked
-- Delete `LAB_ENVIRONMENT`, `TEST_PLAN`, `PUBLISH_TO_XRAY` and `UPLOAD_EVIDENCE`: not used
+- Delete whichever of `LAB_ENVIRONMENT`, `TEST_PLAN`, `PUBLISH_TO_XRAY` and `UPLOAD_EVIDENCE` came with the copy:
+  not used
 - Build Triggers: none (run it on demand, e.g. after a change to the tests). The agent has one executor, so it
   waits for a running lab-all build rather than sharing Docker with it.
 
@@ -216,8 +217,9 @@ replace the copied ones:
 switched on, so ML can be scored on builds whose cause is known. It never publishes to Xray; its evidence goes
 to S3 and its ML insights judge it against lab-all's normal builds. Add one parameter to the copied ones:
 - Choice **`FAULT`**, the 14 faults, one per line: `consumer-slow:200`, `consumer-slow:1000`, `grpc-slow:50`, `grpc-slow:300`, `es-pause:10`, `es-pause:30`, `es-starved:0.5`, `es-starved:0.25`, `kafka-pause:5`, `kafka-pause:15`, `dead-letter-flood:50`, `dead-letter-flood:500`, `host-memory:4`, `host-memory:8`
-- Keep `PARALLEL_TESTS` at `4` (lab-all's), `UPLOAD_EVIDENCE` ticked (ML needs the evidence); `PUBLISH_TO_XRAY`
-  is ignored
+- Keep `PARALLEL_TESTS` at `4` (lab-all's). ML needs the evidence: it is uploaded whenever `EVIDENCE_BUCKET` is
+  set, so leave `UPLOAD_EVIDENCE` ticked if the job has it (without the parameter the upload happens);
+  `PUBLISH_TO_XRAY` is ignored
 - No trigger: run it with **Build with Parameters**, each fault twice (28 builds, about 4 hours), when lab-all is
   idle. `host-memory` never leaves the PC with less than 1.5 GB free.
 
@@ -238,7 +240,7 @@ variables: `ML_CHAOS_JOB`, `ML_BASELINE_JOB`, `ML_MUTATION_JOB` when the jobs ha
 | `PUBLISH_TO_XRAY` | Boolean | ticked | Untick to run the tests without publishing |
 | `STOP_DOCKER` | Boolean | ticked | Untick to keep the containers running between builds (faster) |
 | `PARALLEL_TESTS` | Choice: `1`, `2`, `4`, `8` | `1` | How many tests of a suite run at the same time (Pabot). In `lab-all` each of the four suites gets this many, so `4` means up to 16 Robot processes. The end-to-end tests always run in order |
-| `UPLOAD_EVIDENCE` | Boolean | ticked | Untick to skip uploading the build's evidence to S3 ([infra/README.md](../infra/README.md)) |
+| `UPLOAD_EVIDENCE` | Boolean | ticked | Optional: untick to skip uploading the build's evidence to S3 ([infra/README.md](../infra/README.md)). Without the parameter the evidence is uploaded |
 
 Only `LAB_ENVIRONMENT` must be defined: the build stops at once if it is missing. The others fall back to the
 defaults above. A Choice parameter lists the default first; put the job's usual environment first. Use a

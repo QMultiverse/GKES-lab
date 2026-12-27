@@ -6,6 +6,7 @@ with a 90% credible interval: "3% (0.6-9%) over 34 builds". Then:
 
     broken      its failures form one unbroken run up to the latest build (at least 2): a regression, for
                 UC2 and UC3, not chance
+    failing     it failed in the latest build only: too early to tell broken from flaky
     flaky       it passed and failed on the same commit, or its failures are scattered between passes
     failed once a single failure followed by passes, on a different commit: too little to call
     near-flaky  it always passed, but its waits often needed 3 or more polls: an early warning

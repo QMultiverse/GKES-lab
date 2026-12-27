@@ -1,12 +1,17 @@
 # Stage 3 design: machine learning on the lab's own data
 
-Status: **draft for review**, nothing built yet. Part of a three-stage plan:
+Status: **built** (revision 2: as built, with the 8 recommended decisions of section 23, chosen on 26 Dec 2026;
+how to use it: `ml/README.md`; where the build differs from this design, and the first results: section 25).
+Part of a three-stage plan:
 
 1. **Build telemetry** (done): each build's results as data, in the evidence zip
    (`docs/design/stage-1-build-telemetry.md`).
 2. **Observability** (done): live metrics, dashboards, alerts, and a summary of each run's service behaviour
    (`docs/design/stage-2-observability.md`).
-3. **Machine learning** (this document): a test-intelligence layer, proven on labelled data.
+3. **Machine learning** (this document, built): a test-intelligence layer, proven on labelled data.
+
+Sections 1 to 24 are the design as approved, with **As built** notes where the build differs. Figures such as
+"Amount now" describe the data when the design was written (lab-all builds up to 21).
 
 ## 1. Purpose
 
@@ -69,7 +74,7 @@ Three limits shape the plan:
  Jenkins jobs                                   S3 evidence/, 180 days
  lab-all: every build          ── uploads ──►   one zip per build
  lab-chaos: labelled faults                     telemetry and service metrics
- lab-mutation: planted defects, nightly         logs and failure text
+ lab-mutation: planted defects, on demand       logs and failure text
                                                           │ new builds, read once
                                                           ▼
  S3 ml/ store, 2 years       ◄── reads, writes ──►  ML insights stage
@@ -87,7 +92,8 @@ Three limits shape the plan:
 
 ## 5. The use cases at a glance
 
-Core works from the first builds; Advanced needs the chaos benchmark; Frontier needs a nightly mutation job.
+Core works from the first builds; Advanced needs the chaos benchmark; Frontier needs mutation runs
+(lab-mutation; designed as nightly, built to run on demand).
 
 | Use case | Question it answers | Method | Proven by | Tier |
 |---|---|---|---|---|
@@ -125,6 +131,14 @@ load at the start of the run, new in telemetry, so a busy PC is told apart from 
 **Clean baseline:** fault builds are never trained on; reset points (for example build 18) in
 `ml/baselines.csv`; a drift check (population stability index) turns lasting shifts into reset points.
 
+**As built:** about 25 build figures (total and per-suite time, failed, skipped, extra polls, median and maximum
+of each wait keyword, the service figures, free memory at the start), plus each test's time compared on its own.
+Host CPU load is not recorded, only free memory. The explanation is the robust z-scores of the figures that
+moved most (no SHAP, decision 1). Isolation Forest: 100 trees, seed 7, last 50 builds, a feature used when 80% of
+the history has it. The drift check was not built: UC2's change points show lasting shifts, and a person adds
+the reset point to `ml/baselines.csv`. Builds are compared within (job, Pabot setting, reset segment); lab-chaos
+builds are judged against lab-all's.
+
 ## 7. UC2 Regression timeline: when did it change?
 
 - **Bayesian online change-point detection** (Adams and MacKay, 2007) over each test's time, each wait keyword
@@ -135,6 +149,9 @@ load at the start of the run, new in telemetry, so a busy PC is told apart from 
 - **Output:** "Kafka TC009 has taken 4.2 s since build 34 (2.9 s before; 93% probability). Suspect commits: …".
 
 About 60 lines of NumPy; useful with few builds, because it judges change within one series.
+
+**As built:** expected run length 50 builds, a series needs 6 builds, and a change is reported only once 2
+builds have come after it. The commit list comes from `git log`, commits touching the series' component first.
 
 ## 8. UC3 Root-cause ranking: which component?
 
@@ -158,6 +175,11 @@ PageRank does not beat it, the results say so and the baseline is used.
 
 Jenkins can rerun the same commit on request. A flaky test is listed for its owner, never fails a build.
 
+**As built:** Jeffreys prior, Beta(0.5, 0.5). Verdicts: *broken* (2 or more failures running up to the latest
+build), *failing* (failed in the latest build only, too early to tell), *flaky* (passed and failed on one
+commit, or failures scattered), *failed once* (one failure, passes since), *near-flaky* (median polls of 3 or
+more). Builds with a fault or mutant switched on, and skipped tests, are left out.
+
 ## 10. UC5 Redundant tests: same words, or same behaviour?
 
 **Signal 1, what the test says (NLP):** name, documentation, tags and keyword sequence (Robot Framework's
@@ -168,6 +190,12 @@ consumer behind `LAB_MUTANT` (off by default), for example: search ignores the d
 employee returns INTERNAL instead of NOT_FOUND; the consumer drops a field, writes to the wrong index or skips
 the expiry check. A nightly job runs the suites once per mutant; each test's row of the kill matrix is its
 behavioural fingerprint.
+
+**As built:** 18 mutants (`mutation/mutants.json`): 12 in the gRPC server (g01 to g12) and 6 in the consumer (c01
+to c06). lab-mutation runs on demand (about an hour), once with no mutant and once per mutant. Two tests count
+as the same behaviour when their fingerprints have a Jaccard similarity of 0.8 or more; a text pair whose
+fingerprints are below 0.5 is cleared. Text similarity: TF-IDF over name and documentation (counted twice),
+tags and keyword calls, pairs at cosine 0.5 or more.
 
 **Combining:** strong candidates where both signals agree; weaker ones listed with the reason. **Greedy set
 cover** finds the smallest set of tests that still catches every mutant the full suite catches, with its run
@@ -187,6 +215,10 @@ some removals had other reasons (the Logstash test went because Logstash was gon
 
 Advice at first; a change-aware smoke set first in Jenkins is a later decision.
 
+**As built:** the order is most new mutants per second first, scored by APFD against today's order and 200
+random orders, each mutant left out of the order it is scored on. The change-aware order (changed files to
+components) was not built.
+
 ## 12. UC7 Run time and timeouts
 
 - **Per-test duration model:** gradient-boosted quantile regression (10th, 50th, 90th percentiles), conformally
@@ -199,6 +231,11 @@ Advice at first; a change-aware smoke set first in Jenkins is a later decision.
 
 Scored by median absolute error and interval coverage on new builds.
 
+**As built:** needs 6 comparable builds; the newest 30% calibrate the interval. Simulated Pabot time plus the
+measured setup time gives the build time per process count; the end-to-end suite always runs in one process.
+Proposed timeout: 3 times the slowest delivery seen, rounded up to 5 s, at least 10 s; the current timeouts are
+read from the `wait_for_*` defaults in the libraries. The early warning at halfway was not built.
+
 ## 13. UC8 Failure triage
 
 - **Failure-text clustering:** messages normalised (IDs, times, ports, paths masked), TF-IDF, clustered; new
@@ -210,6 +247,12 @@ Scored by median absolute error and interval coverage on new builds.
 Scored on labelled builds: cluster purity and how often the top match names the right cause. Logs are scanned
 for secrets before storage.
 
+**As built:** failures cluster at cosine 0.5 (average linkage). A template is surging at 3 times its usual count
+and at least 5 more. `run.ps1` saves the gRPC server's log and the consumer's (`docker logs --since` the run's
+start) to `results\<suite>\logs\`; telemetry keeps the top 50 templates per source, with times, IDs, addresses
+and numbers masked (`build.log_templates`). No automated secret scan was built: the services mask secrets in
+their own logs, and a check of the saved logs found no secret values.
+
 ## 14. UC9 Coverage and traceability: exact checks
 
 | Check | How | Shows today |
@@ -219,6 +262,9 @@ for secrets before storage.
 | Kafka refusals | denials triggered against configured principals and operations | which denials are untested |
 | Mutants survived (UC5) | mutants no test catches | behaviour no test checks |
 | Robot and Xray | tests with keys against Xray Tests, Sets, Plan, Executions | tests without a key; the 8 removed tests still in Xray |
+
+**As built:** the Robot and Xray check finds tests without a key and keys used twice in every build; the
+comparison with the project's Xray Tests runs only on request (`ml gaps --xray`, which reads Xray).
 
 ## 15. The chaos benchmark
 
@@ -239,6 +285,13 @@ every other job, logged and recorded in telemetry as `build.fault_injection`.
 plus real incidents labelled by hand in `ml/labels.csv` (build 21: host). Some faults make tests fail; that is
 intended.
 
+**As built:** one switch, `LAB_FAULT=<scenario>:<intensity>` (for example `es-pause:30`; `chaos/__init__.py`),
+the lab-chaos job's `FAULT` choice. The gRPC server and the consumer read it for the two delays; `python -m
+chaos`, run by `run.ps1` around the tests, does the rest. The pauses start 30 s into the tests; host memory
+pressure always leaves 1.5 GB free. lab-chaos stops the background services after its tests, never publishes
+to Xray, and names the build after its fault (for example "#5 es-pause:30"). Mutation runs are one lab-mutation
+build on demand (19 runs: no mutant, then 18 mutants), not nightly.
+
 ## 16. Evaluation plan
 
 | Use case | Measure | Baseline to beat | Target |
@@ -253,6 +306,9 @@ intended.
 | UC8 | cluster purity; right cause first | exact message match | ≥ 70% |
 
 Targets are set before the experiments; a missed target is reported with the reason.
+
+**As built:** `python -m ml evaluate` (lab-ml-train) scores every use case with its counts; nothing is claimed
+from fewer than 5 cases. A chaos build is judged against the normal builds of the same Pabot setting before it.
 
 ## 17. Data store, governance and human review
 
@@ -274,6 +330,13 @@ risk management in banking, without claiming the lab meets any regulation.
 **Human review:** candidates from UC4, UC5 and UC9 go to a review list; decisions (keep, merge, remove, fix) go
 into `ml/reviews.csv` and become ground truth. Nothing is changed automatically.
 
+**As built:** two more areas, `ml/mutation/<job>/` (the latest kill matrix) and `ml/evaluations/` (each
+evaluation and the latest). No model files are stored: every model is refitted from the dataset in each run
+(seconds at this size), and `ml/models/<model>/<version>/` holds its model card. The SHA-256 check before
+loading a stored model is in place for when one is. The review list (`ml review`) covers flaky, redundant and
+low-value tests, survived mutants, timeouts more than twice the proposal, and coverage gaps; rows already
+decided in `ml/reviews.csv` are not proposed again.
+
 ## 18. Sharing the results
 
 | Audience | Where | What |
@@ -283,6 +346,12 @@ into `ml/reviews.csv` and become ground truth. Nothing is changed automatically.
 | Trends | Grafana "ML Insights" | health score, change points, flaky rates, mutation score, predicted against actual run time |
 | Test owners | review list | flaky, redundant, low-value tests, survived mutants, proposed timeouts |
 | Auditors | S3 ml/insights/, model cards | conclusions with model and data versions |
+
+**As built:** Jenkins archives `results/<suite>/ml-insights.json` and `ml-insights.html` (Jenkins' default
+security policy shows the page without its styling). Xray gets an **ML insights comment** on the build's Test
+Execution (Jira REST, the `jira-api` credential), not a section of the execution itself; a link in it opens the
+HTML page. Grafana's ML Insights dashboard (12 panels) reads `lab_ml_*` gauges pushed to Pushgateway in their
+own group (`source="ml"`), so the build's telemetry is never replaced.
 
 ## 19. Pipeline, jobs and commands
 
@@ -295,6 +364,13 @@ into `ml/reviews.csv` and become ground truth. Nothing is changed automatically.
 
 Local commands read S3 but never write to it or to Xray: `ml status`, `ml insights <suite or zip>`,
 `ml redundant [--before <commit>]`, `ml evaluate`, `ml gaps`, `ml mutants`.
+
+**As built:** lab-mutation runs on demand, not nightly. lab-ml-train does not retrain (every build's ML insights
+stage refits the models): it runs `ml evaluate` and `ml review` on the history in S3 and keeps the scores and
+model cards, weekly (`H 6 * * 1`) and after each lab-chaos or lab-mutation build. The commands (`python -m ml`,
+or `.\run.ps1 ml ...`) are `status`, `insights`, `gaps`, `headline`, `redundant`, `mutation`, `share`, `review`
+and `evaluate`; mutation runs are `.\run.ps1 mutation`. `--save` (S3) is refused outside Jenkins; `share
+--push` writes only to the local Pushgateway.
 
 ## 20. Security and privacy
 
@@ -315,6 +391,11 @@ Local commands read S3 but never write to it or to Xray: `ml status`, `ml insigh
 | sentence-transformers, PyTorch CPU, a small model (optional) | embeddings for UC5 | several hundred MB |
 
 Change points, PageRank, Beta-Binomial, set cover and APFD are written in NumPy.
+
+**As built:** installed scikit-learn 1.10.0, scipy 1.18.1, joblib 1.6.0 and drain3 0.9.11 (`requirements.txt`);
+shap and sentence-transformers were not needed (decision 1). The `ml/` modules are dataset, features, baselines,
+health, forest, changepoint, rootcause, flaky, redundancy, mutation, runtime, triage, gaps, registry, store,
+insights, share, review and evaluate. `xray_publisher ml-insights` adds the Jira comment.
 
 | Area | Change |
 |---|---|
@@ -349,6 +430,10 @@ provable. Each phase ends with working results and tests.
 Your steps: approve the downloads, apply the bucket update, keep the PC awake for the collection schedule, and
 review the candidate lists.
 
+**As built:** all six phases were built on 26 Dec 2026, in the order 3a, 3b, 3d, 3c, 3e, 3f, without waiting at
+the gates: each model reports "collecting: N of M builds" until it has enough data, then switches on by itself.
+The gates' data (20 comparable builds, the chaos benchmark, mutation runs) is still to be collected.
+
 ## 23. Decisions for you
 
 | # | Decision | Recommended | Alternative |
@@ -361,6 +446,9 @@ review the candidate lists.
 | 6 | Service logs | capture and mine templates (UC8) | failure text only |
 | 7 | Gating | advisory only; gating after the evaluation | gate on UC1 from the start |
 | 8 | Xray | ML insights section in Test Executions | Jenkins and Grafana only |
+
+**Chosen:** all 8 recommended, on 26 Dec 2026. The collection schedule (decision 3) uses Pabot 4 and publishes
+every scheduled build to Xray.
 
 ## 24. What can be claimed, and what not
 
@@ -380,3 +468,42 @@ review the candidate lists.
 
 **Not claimable:** deep learning, training neural networks, supervised failure prediction at scale, LLM
 fine-tuning. Claim it as lab or portfolio work, with the real build counts.
+
+**As built:** every method in this table is built and tested. A claim's proof point counts only once lab-ml-train's
+results document shows it; see section 25 for where each stands.
+
+## 25. As built: differences and first results
+
+**Not built, or built differently:**
+
+| Designed | As built |
+|---|---|
+| Separate fault variables (`INJECT_CONSUMER_DELAY_MS`, `GRPC_INJECT_DELAY_MS`) | one switch, `LAB_FAULT=<scenario>:<intensity>` (section 15) |
+| About 15 mutants, nightly | 18 mutants (12 gRPC, 6 consumer), lab-mutation on demand |
+| lab-ml-train retrains | models are refitted in every build; lab-ml-train evaluates, writes the model cards and the review list |
+| Xray "ML insights" section | a comment on the Test Execution |
+| Drift check (population stability index) | not built: change points show lasting shifts, a person adds the reset point |
+| Host CPU load as a feature | not recorded; free memory only |
+| Change-aware test order (UC6) | not built; order by new mutants per second |
+| UC7 early warning at halfway | not built |
+| Logs scanned for secrets before storage | no automated scan; the services mask secrets, templates mask numbers and IDs |
+| Model files stored with SHA-256 | none stored (refitted each run); the check is in place for when one is |
+
+**Added beyond the design:** service-log capture in `run.ps1`; the ML insights HTML page; lab-chaos builds judged
+against lab-all's normal builds (`ML_BASELINE_JOB`); proposed timeouts compared with the current ones read from
+the libraries.
+
+**First results** (lab-all builds 12 to 21 rebuilt from their evidence, the two-mutant check, and the first
+Jenkins build with stage 3, lab-all #23, on 27 Dec 2026):
+
+| Use case | Result | Status |
+|---|---|---|
+| UC1 Build health | #23: "collecting: 2 of 5 comparable builds" (builds 20 and 22 at Pabot 4) | waits for 5 comparable builds, then the chaos benchmark |
+| UC2 Change points | found the one reset point in `baselines.csv` (build 18) by itself | 1 of 1 |
+| UC3 Root cause | no labelled build yet | waits for lab-chaos |
+| UC4 Flaky tests | #23: 3 tests (Kafka TC004 and TC007 failing, TC022 flaky) | working |
+| UC5 Redundant tests | average precision 0.134 against chance 0.125 on the 8 removed tests | target missed: text alone does not find them; the mutation fingerprint is the next signal |
+| UC6 Test value | 2-mutant check: 1 killed, `c03-salary-boundary` survived (no test sends a salary of exactly 70000) | waits for the full lab-mutation run |
+| UC7 Run time | builds 12 to 21: 80% interval held 83% of 224 test times; median error 62% against 50% for "same as last build" | too few comparable builds to claim |
+| UC8 Failure triage | #23: Kafka TC004 and TC007 grouped as one new kind of failure | no labelled failures yet |
+| UC9 Coverage | no test receives INVALID_ARGUMENT or ALREADY_EXISTS; no test produces `unknown-key`; no denial test for `metrics` | working |
