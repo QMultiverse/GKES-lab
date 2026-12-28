@@ -32,3 +32,6 @@ scipy==1.18.1
 scikit-learn==1.10.0
 joblib==1.6.0
 drain3==0.9.11
+
+pytest==9.2.0
+pytest-mock==3.17.0

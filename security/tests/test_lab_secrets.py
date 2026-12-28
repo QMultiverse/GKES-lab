@@ -5,80 +5,67 @@ Tests for the lab secrets file and the Elasticsearch connection options. Files a
 """
 
 import json
-import os
-import shutil
+import re
 import tempfile
-import unittest
 from pathlib import Path
-from unittest import mock
+
+import pytest
 
 from security import clients, lab_secrets
 
+@pytest.fixture
+def secrets_path(tmp_path):
+    return tmp_path / "sub" / "secrets.json"
 
-class LabSecretsTests(unittest.TestCase):
-    def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
-        self.file = self.dir / "sub" / "secrets.json"
+def test_creates_every_password(secrets_path):
+    summary = lab_secrets.create(secrets_path)
+    values = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert set(values) == set(lab_secrets.KEYS)
+    assert len(set(values.values())) == len(lab_secrets.KEYS)  # all different
+    for value in values.values():
+        assert len(value) >= 32
+        assert re.search(r"^[A-Za-z0-9_-]+$", value )  # nothing that needs quoting
+        assert value not in summary  # never printed
 
-    def tearDown(self):
-        shutil.rmtree(self.dir, ignore_errors=True)
+def test_existing_values_are_kept_and_missing_ones_added(secrets_path):
+    secrets_path.parent.mkdir(parents=True)
+    secrets_path.write_text(json.dumps({"elastic_password": "keep-me"}), encoding="utf-8")
+    summary = lab_secrets.create(secrets_path)
+    values = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert values["elastic_password"] == "keep-me"
+    assert "es_tests_password" in summary
+    assert "kept" in lab_secrets.create(secrets_path)
 
-    def test_creates_every_password(self):
-        summary = lab_secrets.create(self.file)
-        values = json.loads(self.file.read_text(encoding="utf-8"))
-        self.assertEqual(set(values), set(lab_secrets.KEYS))
-        self.assertEqual(len(set(values.values())), len(lab_secrets.KEYS))  # all different
-        for value in values.values():
-            self.assertGreaterEqual(len(value), 32)
-            self.assertRegex(value, r"^[A-Za-z0-9_-]+$")  # nothing that needs quoting
-            self.assertNotIn(value, summary)  # never printed
-
-    def test_existing_values_are_kept_and_missing_ones_added(self):
-        self.file.parent.mkdir(parents=True)
-        self.file.write_text(json.dumps({"elastic_password": "keep-me"}), encoding="utf-8")
-        summary = lab_secrets.create(self.file)
-        values = json.loads(self.file.read_text(encoding="utf-8"))
-        self.assertEqual(values["elastic_password"], "keep-me")
-        self.assertIn("es_tests_password", summary)
-        self.assertIn("kept", lab_secrets.create(self.file))
-
-    def test_lab_secrets_file_names_the_file(self):
-        with mock.patch.dict(os.environ, {"LAB_SECRETS_FILE": str(self.file)}):
-            self.assertEqual(lab_secrets.secrets_file(), self.file)
-        with mock.patch.dict(os.environ):
-            os.environ.pop("LAB_SECRETS_FILE", None)
-            self.assertEqual(lab_secrets.secrets_file(), Path.home() / ".lab" / "secrets.json")
+def test_lab_secrets_file_names_the_file(secrets_path, monkeypatch):
+    monkeypatch.setenv("LAB_SECRETS_FILE", str(secrets_path))
+    assert lab_secrets.secrets_file() == secrets_path
+    monkeypatch.delenv("LAB_SECRETS_FILE", raising=None)
+    assert lab_secrets.secrets_file() == Path.home() / ".lab" / "secrets.json"
 
 
-class ElasticsearchOptionsTests(unittest.TestCase):
-    def test_https_with_the_lab_ca_and_the_tests_user(self):
-        with mock.patch.dict(os.environ, {"ES_TESTS_PASSWORD": "pw"}), \
-                mock.patch.object(clients, "CERT_DIR", Path(__file__).parent):
-            ca = Path(__file__).parent / "ca.crt"
-            ca.write_text("not used", encoding="utf-8")
-            try:
-                options = clients.elasticsearch_options("localhost", 9200)
-            finally:
-                ca.unlink()
-        self.assertEqual(options["hosts"], ["https://localhost:9200"])
-        self.assertEqual(options["ca_certs"], str(ca))
-        self.assertEqual(options["basic_auth"], ("robot-tests", "pw"))
+def test_https_with_the_lab_ca_and_the_tests_user(tmp_path, monkeypatch):
+    monkeypatch.setenv("ES_TESTS_PASSWORD", "pw")
+    monkeypatch.setattr(clients, "CERT_DIR", tmp_path)
+    ca = tmp_path / "ca.crt"
+    ca.write_text("not used", encoding="utf-8")
+    options = clients.elasticsearch_options("localhost", 9200)
+    assert options["hosts"] == ["https://localhost:9200"]
+    assert options["ca_certs"] == str(ca)
+    assert options["basic_auth"] == ("robot-tests", "pw")
 
-    def test_without_the_password_the_error_says_what_to_do(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            with self.assertRaisesRegex(RuntimeError, "run.ps1"):
-                clients.elasticsearch_options(scheme="http")
+def test_without_the_password_the_error_says_what_to_do(monkeypatch):
+    monkeypatch.delenv("ES_TESTS_PASSWORD", raising=False)
+    with pytest.raises(RuntimeError, match="run.ps1"):
+            clients.elasticsearch_options(scheme="http")
 
-    def test_plain_http_and_no_credentials_for_the_refusal_tests(self):
-        options = clients.elasticsearch_options(scheme="http", credentials=False)
-        self.assertEqual(options["hosts"], ["http://localhost:9200"])
-        self.assertNotIn("basic_auth", options)
-        self.assertNotIn("ca_certs", options)
+def test_plain_http_and_no_credentials_for_the_refusal_tests():
+    options = clients.elasticsearch_options(scheme="http", credentials=False)
+    assert options["hosts"] == ["http://localhost:9200"]
+    assert "basic_auth" not in options
+    assert "ca_certs" not in options
 
-    def test_a_missing_ca_says_to_make_the_certificates(self):
-        with self.assertRaisesRegex(FileNotFoundError, "run.ps1 certs"):
-            clients.elasticsearch_options(ca_cert="no-such-ca.crt", credentials=False)
+def test_a_missing_ca_says_to_make_the_certificates():
+    with pytest.raises(FileNotFoundError, match="run.ps1 certs"):
+        clients.elasticsearch_options(ca_cert="no-such-ca.crt", credentials=False)
 
 
-if __name__ == "__main__":
-    unittest.main()
